@@ -1,0 +1,6 @@
+{
+  "name": "SCREEN",
+  "description": "Mobile-first digital film entertainment, streaming, and independent cinema distribution platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
