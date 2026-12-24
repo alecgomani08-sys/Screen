@@ -165,6 +165,56 @@ db.exec(`
     created_at TEXT NOT NULL,
     FOREIGN KEY (ad_id) REFERENCES ad_campaigns(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS channel_schedules (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    start_time TEXT NOT NULL,
+    end_time TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    day_of_week TEXT NOT NULL DEFAULT 'daily',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (channel_id) REFERENCES live_channels(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_channel_schedules_channel ON channel_schedules(channel_id, start_time);
+
+  CREATE TABLE IF NOT EXISTS media_assets (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL DEFAULT 'video/mp4',
+    source_format TEXT DEFAULT '',
+    sha256_hash TEXT DEFAULT '',
+    preset TEXT NOT NULL DEFAULT 'standard_hd' CHECK (preset IN ('data_saver', 'standard_hd', 'high_quality', 'original')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'uploading', 'processing', 'completed', 'failed')),
+    progress_percent INTEGER NOT NULL DEFAULT 0,
+    processing_stage TEXT DEFAULT '',
+    error_message TEXT DEFAULT '',
+    original_size_bytes INTEGER NOT NULL DEFAULT 0,
+    compressed_size_bytes INTEGER NOT NULL DEFAULT 0,
+    hls_size_bytes INTEGER NOT NULL DEFAULT 0,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    duration_seconds REAL NOT NULL DEFAULT 0,
+    video_codec TEXT DEFAULT '',
+    audio_codec TEXT DEFAULT '',
+    original_file_key TEXT DEFAULT '',
+    optimized_file_key TEXT DEFAULT '',
+    hls_dir_key TEXT DEFAULT '',
+    thumbnail_key TEXT DEFAULT '',
+    renditions_json TEXT DEFAULT '[]',
+    keep_original INTEGER NOT NULL DEFAULT 1,
+    total_chunks INTEGER NOT NULL DEFAULT 0,
+    received_chunks INTEGER NOT NULL DEFAULT 0,
+    attached_channel_id TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_media_assets_status ON media_assets(status, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_media_assets_hash ON media_assets(sha256_hash);
 `);
 
 // Safe migrations for existing databases created before Live TV upload/connect fields

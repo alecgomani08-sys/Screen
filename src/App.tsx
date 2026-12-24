@@ -10,7 +10,6 @@ import { LiveTVView } from './components/LiveTVView';
 import { ScreenWordmark } from './components/ScreenBrand';
 import { SettingsView } from './components/SettingsView';
 import { StoreView } from './components/StoreView';
-import { WalletView } from './components/WalletView';
 import type {
   AdCampaign,
   AppTab,
@@ -18,9 +17,10 @@ import type {
   Film,
   LibraryItem,
   LiveChannel,
+  PlayerPreferences,
   User,
-  WalletData,
 } from './types';
+import { loadPlayerPreferences, savePlayerPreferences } from './utils/schedule';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('home');
@@ -32,17 +32,23 @@ export default function App() {
   const [liveChannels, setLiveChannels] = useState<LiveChannel[]>([]);
   const [bannerAds, setBannerAds] = useState<AdCampaign[]>([]);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
-  const [walletData, setWalletData] = useState<WalletData | null>(null);
 
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingLive, setLoadingLive] = useState(true);
   const [loadingLibrary, setLoadingLibrary] = useState(false);
-  const [loadingWallet, setLoadingWallet] = useState(false);
 
   const [selectedFilm, setSelectedFilm] = useState<Film | null>(null);
   const [returnTabAfterAuth, setReturnTabAfterAuth] = useState<AppTab | null>(null);
   const [pendingFilmAfterAuth, setPendingFilmAfterAuth] = useState<Film | null>(null);
+  const [playerPreferences, setPlayerPreferences] = useState<PlayerPreferences>(() =>
+    loadPlayerPreferences()
+  );
   const [toast, setToast] = useState<string | null>(null);
+
+  const handlePreferencesChange = (next: PlayerPreferences) => {
+    setPlayerPreferences(next);
+    savePlayerPreferences(next);
+  };
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -72,24 +78,16 @@ export default function App() {
   const fetchUserData = useCallback(async (currentUser: User | null) => {
     if (!currentUser) {
       setLibraryItems([]);
-      setWalletData(null);
       return;
     }
     setLoadingLibrary(true);
-    setLoadingWallet(true);
     try {
-      const [libRes, walRes] = await Promise.all([
-        apiRequest<{ items: LibraryItem[] }>('/api/library'),
-        apiRequest<WalletData>('/api/wallet'),
-      ]);
+      const libRes = await apiRequest<{ items: LibraryItem[] }>('/api/library');
       setLibraryItems(libRes.items);
-      setWalletData(walRes);
-      setUser((prev) => (prev ? { ...prev, walletCredits: walRes.balance } : prev));
     } catch {
       // ignore
     } finally {
       setLoadingLibrary(false);
-      setLoadingWallet(false);
     }
   }, []);
 
@@ -123,7 +121,6 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setLibraryItems([]);
-    setWalletData(null);
     if (activeTab === 'admin' || activeTab === 'distributor') {
       setActiveTab('home');
     }
@@ -131,14 +128,12 @@ export default function App() {
     showToast('Signed out');
   };
 
-  const handlePurchaseFilm = async (film: Film) => {
+  const handleSaveFilm = async (film: Film) => {
     const res = await apiRequest<{
-      balance: number;
       message: string;
     }>(`/api/films/${encodeURIComponent(film.id)}/purchase`, {
       method: 'POST',
     });
-    setUser((prev) => (prev ? { ...prev, walletCredits: res.balance } : prev));
     await Promise.all([fetchCatalog(), fetchUserData(user)]);
     setSelectedFilm(null);
     showToast(res.message);
@@ -220,10 +215,10 @@ export default function App() {
           <div className="shrink-0">
             {user ? (
               <button
-                onClick={() => setActiveTab('wallet')}
-                className="min-h-[36px] px-3 rounded-lg bg-[#161920] hover:bg-[#1E232D] border border-white/10 text-xs font-mono font-semibold text-teal-400 tabular-nums whitespace-nowrap"
+                onClick={() => setActiveTab('library')}
+                className="min-h-[36px] px-3 rounded-lg bg-[#161920] hover:bg-[#1E232D] border border-white/10 text-xs font-semibold text-teal-400 whitespace-nowrap"
               >
-                {user.walletCredits} cr
+                My Movies
               </button>
             ) : (
               <button
@@ -272,12 +267,15 @@ export default function App() {
             loading={loadingLive}
             bannerAd={bannerAds[1] || bannerAds[0] || null}
             initialChannelId={initialLiveChannelId}
+            preferences={playerPreferences}
+            onPreferencesChange={handlePreferencesChange}
             onChannelsChanged={fetchCatalog}
             onOpenAuth={() => {
               setReturnTabAfterAuth('live');
               setActiveTab('settings');
             }}
             onUserUpdated={handleUserUpdated}
+            onClearInitialChannel={() => setInitialLiveChannelId(null)}
           />
         ) : activeTab === 'store' && catalog ? (
           <StoreView
@@ -300,21 +298,11 @@ export default function App() {
               setActiveTab('settings');
             }}
           />
-        ) : activeTab === 'wallet' ? (
-          <WalletView
-            user={user}
-            wallet={walletData}
-            loading={loadingWallet}
-            onWalletUpdated={() => fetchUserData(user)}
-            onOpenAuth={() => {
-              setReturnTabAfterAuth('wallet');
-              setActiveTab('settings');
-            }}
-          />
         ) : activeTab === 'distributor' ? (
           <DistributorView
             user={user}
             categories={catalog?.categories || []}
+            liveChannels={liveChannels}
             onOpenAuth={() => {
               setReturnTabAfterAuth('distributor');
               setActiveTab('settings');
@@ -333,6 +321,8 @@ export default function App() {
         ) : (
           <SettingsView
             user={user}
+            preferences={playerPreferences}
+            onPreferencesChange={handlePreferencesChange}
             onAuthSuccess={handleAuthSuccess}
             onUserUpdated={handleUserUpdated}
             onLogout={handleLogout}
@@ -384,23 +374,19 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Film Detail / Purchase Modal */}
+      {/* Film Detail Modal */}
       {selectedFilm && (
         <FilmDetailSheet
           film={selectedFilm}
           user={user}
           isOwned={ownedFilmIds.includes(selectedFilm.id)}
           onClose={() => setSelectedFilm(null)}
-          onPurchase={handlePurchaseFilm}
+          onSave={handleSaveFilm}
           onGoToAuth={() => {
             setPendingFilmAfterAuth(selectedFilm);
             setReturnTabAfterAuth(activeTab);
             setSelectedFilm(null);
             setActiveTab('settings');
-          }}
-          onGoToWallet={() => {
-            setSelectedFilm(null);
-            setActiveTab('wallet');
           }}
         />
       )}

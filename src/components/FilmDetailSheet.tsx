@@ -1,6 +1,5 @@
 import { useState } from 'react';
-import { Check, ShoppingBag, X } from 'lucide-react';
-import { formatBytes } from '../api';
+import { Bookmark, Check, X } from 'lucide-react';
 import type { Film, User } from '../types';
 import { FilmPosterArtwork } from './ScreenBrand';
 
@@ -9,9 +8,8 @@ interface FilmDetailSheetProps {
   user: User | null;
   isOwned: boolean;
   onClose: () => void;
-  onPurchase: (film: Film) => Promise<void>;
+  onSave: (film: Film) => Promise<void>;
   onGoToAuth: () => void;
-  onGoToWallet: () => void;
 }
 
 export function FilmDetailSheet({
@@ -19,30 +17,25 @@ export function FilmDetailSheet({
   user,
   isOwned,
   onClose,
-  onPurchase,
+  onSave,
   onGoToAuth,
-  onGoToWallet,
 }: FilmDetailSheetProps) {
-  const [purchasing, setPurchasing] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const handleBuy = async () => {
+  const handleSave = async () => {
     if (!user) {
       onGoToAuth();
       return;
     }
-    if (user.walletCredits < film.priceCredits) {
-      setErrorMsg(`You need ${film.priceCredits} credits (balance: ${user.walletCredits}).`);
-      return;
-    }
-    setPurchasing(true);
+    setSaving(true);
     setErrorMsg(null);
     try {
-      await onPurchase(film);
+      await onSave(film);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Purchase failed.');
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save this movie.');
     } finally {
-      setPurchasing(false);
+      setSaving(false);
     }
   };
 
@@ -77,7 +70,7 @@ export function FilmDetailSheet({
               </button>
             </div>
             <p className="text-xs text-slate-400 mt-1">
-              {film.genre} · {film.releaseYear} · {film.country}
+              {film.genre} · {film.releaseYear} · {film.country} · <span className="text-teal-400 font-semibold">Free</span>
             </p>
             <p className="text-xs text-slate-400 mt-0.5">
               Dir. {film.director} · {film.distributorName}
@@ -88,31 +81,9 @@ export function FilmDetailSheet({
         <div className="p-4 space-y-4 overflow-y-auto">
           <p className="text-sm text-slate-200 leading-relaxed">{film.synopsis}</p>
 
-          <div className="grid grid-cols-2 gap-3 p-3 rounded-xl bg-[#0F1115] border border-white/5 text-xs">
-            <div>
-              <p className="text-slate-400">Archive Storage</p>
-              <p className="font-mono text-slate-200 mt-0.5 tabular-nums">
-                {formatBytes(film.compressionSummary.compressedSizeBytes)}
-                <span className="text-teal-400 ml-1">(-{film.compressionSummary.savingsPercent}%)</span>
-              </p>
-            </div>
-            <div>
-              <p className="text-slate-400">Restored Stream</p>
-              <p className="font-mono text-slate-200 mt-0.5 tabular-nums">
-                {formatBytes(film.compressionSummary.originalSizeBytes)} · {film.compressionSummary.codec}
-              </p>
-            </div>
-          </div>
-
           {errorMsg && (
-            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-200 flex items-center justify-between gap-2">
-              <span>{errorMsg}</span>
-              <button
-                onClick={onGoToWallet}
-                className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 text-white font-medium whitespace-nowrap shrink-0"
-              >
-                Recharge Wallet
-              </button>
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs text-rose-200">
+              {errorMsg}
             </div>
           )}
         </div>
@@ -127,16 +98,16 @@ export function FilmDetailSheet({
           {isOwned ? (
             <div className="flex-1 min-h-[44px] px-4 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-300 text-xs font-bold flex items-center justify-center gap-1.5">
               <Check className="w-4 h-4" />
-              Owned in My Movies
+              Saved in My Movies
             </div>
           ) : (
             <button
-              onClick={handleBuy}
-              disabled={purchasing}
+              onClick={handleSave}
+              disabled={saving}
               className="flex-1 min-h-[44px] px-4 rounded-xl bg-teal-500 hover:bg-teal-400 disabled:opacity-60 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
             >
-              <ShoppingBag className="w-4 h-4" />
-              {purchasing ? 'Unlocking...' : `Buy · ${film.priceCredits} Credits`}
+              <Bookmark className="w-4 h-4" />
+              {saving ? 'Saving...' : 'Save to My Movies (Free)'}
             </button>
           )}
         </div>

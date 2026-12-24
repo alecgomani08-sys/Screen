@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Check, Search, ShoppingBag } from 'lucide-react';
+import { Bookmark, Check, Search } from 'lucide-react';
 import type { AdCampaign, Category, Film } from '../types';
 import { FilmPosterArtwork } from './ScreenBrand';
 import { SponsorBanner } from './SponsorBanner';
@@ -150,24 +150,16 @@ export function StoreView({
                         className="flex-1 min-h-[38px] px-2.5 rounded-lg bg-teal-500/20 text-teal-300 border border-teal-500/30 text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap"
                       >
                         <Check className="w-3.5 h-3.5" />
-                        Owned · Details
+                        Saved
                       </button>
                     ) : (
-                      <>
-                        <button
-                          onClick={() => onSelectFilm(film)}
-                          className="flex-1 min-h-[38px] px-2.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors tabular-nums"
-                        >
-                          <ShoppingBag className="w-3 h-3" />
-                          {film.priceCredits} cr
-                        </button>
-                        <button
-                          onClick={() => onSelectFilm(film)}
-                          className="min-h-[38px] px-3 rounded-lg bg-white/8 hover:bg-white/15 text-slate-200 hover:text-white text-[11px] font-medium whitespace-nowrap shrink-0"
-                        >
-                          Details
-                        </button>
-                      </>
+                      <button
+                        onClick={() => onSelectFilm(film)}
+                        className="flex-1 min-h-[38px] px-2.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
+                      >
+                        <Bookmark className="w-3 h-3" />
+                        Free · Details
+                      </button>
                     )}
                   </div>
                 </div>

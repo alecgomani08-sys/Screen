@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Clock, Film as FilmIcon, Radio, Upload, XCircle } from 'lucide-react';
+import { CheckCircle2, Clock, Film as FilmIcon, HardDrive, Radio, Upload, XCircle } from 'lucide-react';
 import { apiRequest, formatBytes } from '../api';
-import type { Category, Film, User } from '../types';
+import type { Category, Film, LiveChannel, User } from '../types';
+import { MediaManagerView } from './MediaManagerView';
 import { FilmPosterArtwork } from './ScreenBrand';
 
 interface DistributorViewProps {
   user: User | null;
   categories: Category[];
+  liveChannels: LiveChannel[];
   onOpenAuth: () => void;
   onUserUpdated: (user: User, token?: string) => void;
   onSubmitted: () => Promise<void>;
@@ -16,6 +18,7 @@ interface DistributorViewProps {
 export function DistributorView({
   user,
   categories,
+  liveChannels,
   onOpenAuth,
   onUserUpdated,
   onSubmitted,
@@ -23,6 +26,7 @@ export function DistributorView({
 }: DistributorViewProps) {
   const [submissions, setSubmissions] = useState<Film[]>([]);
   const [loading, setLoading] = useState(false);
+  const [studioSection, setStudioSection] = useState<'films' | 'media'>('films');
 
   // Submission Form State
   const [title, setTitle] = useState('');
@@ -33,7 +37,6 @@ export function DistributorView({
   const [director, setDirector] = useState('');
   const [country, setCountry] = useState('');
   const [releaseYear, setReleaseYear] = useState('2026');
-  const [priceCredits, setPriceCredits] = useState('35');
 
   const [posterFile, setPosterFile] = useState<File | null>(null);
   const [trailerFile, setTrailerFile] = useState<File | null>(null);
@@ -114,7 +117,7 @@ export function DistributorView({
       form.append('director', director || user?.displayName || 'Independent Director');
       form.append('country', country || 'International');
       form.append('releaseYear', releaseYear);
-      form.append('priceCredits', priceCredits);
+      form.append('priceCredits', '0');
       if (posterFile) form.append('poster', posterFile);
       if (trailerFile) form.append('trailer', trailerFile);
       form.append('movieFile', movieFile);
@@ -259,17 +262,45 @@ export function DistributorView({
             Submit & Manage Releases
           </h1>
         </div>
-        {onOpenLiveTV && (
-          <button
-            onClick={onOpenLiveTV}
-            className="min-h-[40px] px-4 rounded-xl bg-white/10 hover:bg-teal-500 hover:text-slate-950 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-          >
-            <Radio className="w-4 h-4 text-rose-500" />
-            Connect / Upload Live TV
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 p-1 rounded-xl bg-[#161920] border border-white/10">
+            <button
+              onClick={() => setStudioSection('films')}
+              className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold ${
+                studioSection === 'films' ? 'bg-teal-500 text-slate-950' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Films
+            </button>
+            <button
+              onClick={() => setStudioSection('media')}
+              className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 ${
+                studioSection === 'media' ? 'bg-teal-500 text-slate-950' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              Media Manager
+            </button>
+          </div>
+          {onOpenLiveTV && (
+            <button
+              onClick={onOpenLiveTV}
+              className="min-h-[40px] px-4 rounded-xl bg-white/10 hover:bg-teal-500 hover:text-slate-950 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <Radio className="w-4 h-4 text-rose-500" />
+              Connect / Upload Live TV
+            </button>
+          )}
+        </div>
       </div>
 
+      {studioSection === 'media' ? (
+        <MediaManagerView
+          user={user}
+          channels={liveChannels}
+          onChannelsChanged={onSubmitted}
+        />
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Submission Form */}
         <form
@@ -278,31 +309,16 @@ export function DistributorView({
         >
           <h2 className="font-display text-base font-bold text-white">New Film Submission</h2>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="text-xs text-slate-300 block">Film Title</label>
-              <input
-                type="text"
-                required
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Harbor Signal"
-                className="w-full min-h-[42px] px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-xs text-slate-300 block">Price (Credits)</label>
-              <input
-                type="number"
-                required
-                min={5}
-                max={1000}
-                value={priceCredits}
-                onChange={(e) => setPriceCredits(e.target.value)}
-                className="w-full min-h-[42px] px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs font-mono text-white tabular-nums"
-              />
-            </div>
+          <div className="space-y-1">
+            <label className="text-xs text-slate-300 block">Film Title</label>
+            <input
+              type="text"
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="e.g. Harbor Signal"
+              className="w-full min-h-[42px] px-3 rounded-xl bg-[#0F1115] border border-white/10 text-xs text-white"
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -436,7 +452,7 @@ export function DistributorView({
           </div>
 
           <p className="text-[11px] text-slate-400">
-            Uploaded movie masters are compressed into the screenit Media Vault (`gzip-vault-v1`) and restored automatically when viewers complete a purchase.
+            All movies on screenit are free for viewers. Uploaded masters are stored in the compressed Media Vault (`gzip-vault-v1`).
           </p>
 
           {feedback && (
@@ -518,7 +534,7 @@ export function DistributorView({
                     </div>
 
                     <p className="text-[11px] text-slate-400 truncate">
-                      {sub.genre} · {sub.priceCredits} Credits · {sub.salesCount || 0} sales
+                      {sub.genre} · Free · {sub.salesCount || 0} saves
                     </p>
                     <p className="text-[11px] font-mono text-slate-400 tabular-nums">
                       Vault: {formatBytes(sub.compressionSummary.compressedSizeBytes)} (
@@ -534,6 +550,7 @@ export function DistributorView({
           )}
         </section>
       </div>
+      )}
     </div>
   );
 }

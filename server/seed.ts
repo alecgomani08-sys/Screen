@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { db } from './db.ts';
+import { db, getConfig, setConfig } from './db.ts';
 import { hashPassword } from './auth.ts';
 import { mediaVault } from './mediaVault.ts';
 
@@ -544,8 +544,9 @@ async function seedLiveAndAdsIfEmpty(): Promise<void> {
     );
   }
 
+  const channelsAlreadySeeded = getConfig('live_channels_seeded') === '1';
   const chCount = db.prepare('SELECT COUNT(*) as cnt FROM live_channels').get() as { cnt: number };
-  if (chCount.cnt === 0) {
+  if (!channelsAlreadySeeded && chCount.cnt === 0) {
     const chMoviesBuf = generateSampleMp4Buffer('LIVE_MOVIES', '0x0d1b22', 18, 220);
     const chNewsBuf = generateSampleMp4Buffer('LIVE_NEWS', '0x111a26', 18, 262);
     const chSportsBuf = generateSampleMp4Buffer('LIVE_SPORTS', '0x14221b', 18, 196);
@@ -665,5 +666,115 @@ async function seedLiveAndAdsIfEmpty(): Promise<void> {
       1,
       now
     );
+    setConfig('live_channels_seeded', '1');
+  } else if (!channelsAlreadySeeded && chCount.cnt > 0) {
+    setConfig('live_channels_seeded', '1');
+  }
+
+  // Seed real 24-hour daily EPG programme schedules once when empty so every channel has exact start/end times
+  const schedulesAlreadySeeded = getConfig('channel_schedules_seeded') === '1';
+  const schedCount = db.prepare('SELECT COUNT(*) as cnt FROM channel_schedules').get() as { cnt: number };
+  if (!schedulesAlreadySeeded && schedCount.cnt === 0) {
+    const channelRows = db.prepare('SELECT id, category FROM live_channels').all() as Array<{
+      id: string;
+      category: string;
+    }>;
+
+    const lineups: Record<string, Array<[string, string, string, string, number]>> = {
+      Movies: [
+        ['00:00', '02:00', 'Midnight Director Cut', 'Late-night festival thriller & restored archive feature.', 120],
+        ['02:00', '04:00', 'World Cinema Encore', 'International independent selections from the vault.', 120],
+        ['04:00', '06:00', 'Dawn Short Films', 'Award-winning short dramas and visual essays.', 120],
+        ['06:00', '08:00', 'Morning Classics', 'Timeless cinema restores and filmmaker spotlights.', 120],
+        ['08:00', '10:00', 'Matinee Showcase', 'Contemporary dramas curated for daytime viewing.', 120],
+        ['10:00', '12:00', 'Studio Portraits', 'Behind-the-scenes interviews and featurettes.', 120],
+        ['12:00', '14:00', 'Midday Feature', 'Full-length independent cinema presentation.', 120],
+        ['14:00', '16:00', 'Festival Selects', 'Official selection highlights from regional festivals.', 120],
+        ['16:00', '18:00', 'Lagos Midnight', 'Atmospheric thriller set along coastal night roads.', 120],
+        ['18:00', '20:00', 'Horizon Protocol — Live Broadcast Cut', 'Prime-time sci-fi premiere with director commentary.', 120],
+        ['20:00', '22:00', 'Prime Cinema Double Bill', 'Back-to-back acclaimed African & world cinema features.', 120],
+        ['22:00', '00:00', 'After Hours Noir', 'Atmospheric mystery and neo-noir independent films.', 120],
+      ],
+      News: [
+        ['00:00', '03:00', 'Overnight World Briefing', 'Rolling international headlines and market checks.', 180],
+        ['03:00', '06:00', 'Early Edition Wire', 'Regional updates and breaking dispatches.', 180],
+        ['06:00', '08:30', 'Morning News Desk', 'Live headlines, weather outlook, and commute briefs.', 150],
+        ['08:30', '10:00', 'Business & Markets Open', 'Currency moves, commodities, and tech listings.', 90],
+        ['10:00', '12:00', 'Mid-Morning Report', 'In-depth interviews and correspondent live hits.', 120],
+        ['12:00', '13:00', 'Midday Headlines', 'Top stories from across Africa and the globe.', 60],
+        ['13:00', '15:00', 'Africa Tech Report', 'Startups, broadband expansion, and media innovation.', 120],
+        ['15:00', '17:00', 'Afternoon Live Wire', 'Policy briefings, culture news, and field reports.', 120],
+        ['17:00', '18:00', 'Global Evening Preview', 'Countdown to the evening flagship news broadcast.', 60],
+        ['18:00', '18:30', 'Evening News', 'Flagship evening bulletin covering top world stories.', 30],
+        ['18:30', '19:30', 'Sports & Business Recap', 'Results, analysis, and market closing numbers.', 60],
+        ['19:30', '21:00', 'Prime Time Debate', 'Panel discussion on policy, science, and cinema.', 90],
+        ['21:00', '22:00', 'Global Evening Desk Live', 'Late evening update and live bureau connections.', 60],
+        ['22:00', '00:00', 'Nightline Digest', 'Summary of the day’s defining stories and tomorrow’s lookahead.', 120],
+      ],
+      Sports: [
+        ['00:00', '03:00', 'Midnight Motorsport', 'Classic rally replays and circuit highlights.', 180],
+        ['03:00', '06:00', 'Overnight Replay Vault', 'Full match replays from continental leagues.', 180],
+        ['06:00', '08:00', 'Morning Sports Flash', 'Scores, tables, and fixture previews for today.', 120],
+        ['08:00', '10:00', 'Training Ground Live', 'Team news, press conferences, and injury updates.', 120],
+        ['10:00', '12:00', 'Tactical Chalkboard', 'Detailed match breakdowns and player tracking.', 120],
+        ['12:00', '14:00', 'Midday Highlights', 'Top goals, saves, and finishes from the week.', 120],
+        ['14:00', '16:00', 'Track & Field Focus', 'Athletics previews and championship archives.', 120],
+        ['16:00', '18:00', 'Pre-Match Studio', 'Lineups, form guide, and expert predictions.', 120],
+        ['18:00', '19:00', 'Continental Highlights Hour', 'Fast-paced recap of major fixtures and goals.', 60],
+        ['19:00', '21:00', 'Prime Matchday Live', 'Feature match coverage and post-game reaction.', 120],
+        ['21:00', '22:30', 'Post-Match Debate', 'Live studio analysis and fan talking points.', 90],
+        ['22:30', '00:00', 'Late Night Sports Wrap', 'Final results across football, basketball, and motorsport.', 90],
+      ],
+      Comedy: [
+        ['00:00', '03:00', 'Late Night Stand-Up', 'Uncut club sets and festival comedy showcases.', 180],
+        ['03:00', '06:00', 'Insomniac Sketches', 'Short-form satire and deadpan sitcom marathons.', 180],
+        ['06:00', '09:00', 'Breakfast Chuckles', 'Lighthearted shorts to start the morning.', 180],
+        ['09:00', '12:00', 'Indie Sitcom Block', 'Back-to-back episodes of independent series.', 180],
+        ['12:00', '14:00', 'Lunchtime Laughs', 'Quick 10-minute comedy shorts and improv reels.', 120],
+        ['14:00', '17:00', 'Extra Credit — Marathon Block', 'Campus comedy specials and ensemble sketches.', 180],
+        ['17:00', '19:00', 'Three Flights Up', 'Urban apartment comedy showcase and bloopers.', 120],
+        ['19:00', '21:00', 'Prime Comedy Specials', 'Headliner stand-up sets from across the continent.', 120],
+        ['21:00', '22:30', 'Roast & Panel Hour', 'Quick-wit panel games and guest comedians.', 90],
+        ['22:30', '00:00', 'Midnight Comedy Club', 'Fresh voices and underground open-mic highlights.', 90],
+      ],
+      Documentary: [
+        ['00:00', '03:00', 'Planet After Dark', 'Nocturnal wildlife expeditions and ambient soundscapes.', 180],
+        ['03:00', '06:00', 'Archive Histories', 'Restored historical reels and oral histories.', 180],
+        ['06:00', '09:00', 'Morning Field Notes', 'Short observational docs on craft and nature.', 180],
+        ['09:00', '12:00', 'Science & Earth', 'Climate systems, oceans, and engineering marvels.', 180],
+        ['12:00', '15:00', 'Architecture & Cities', 'Urban design portraits from Lagos, Nairobi, and Cape Town.', 180],
+        ['15:00', '18:00', 'Nairobi Soundcheck', 'Cultural portrait following independent recording studios.', 180],
+        ['18:00', '20:00', 'Echoes of Kalahari — Live Feature', 'Acoustic field recording documentary feature.', 120],
+        ['20:00', '22:00', 'Longform Investigations', 'Feature-length journalism and social portraits.', 120],
+        ['22:00', '00:00', 'Quiet Horizons', 'Slow cinema landscapes and natural sound journeys.', 120],
+      ],
+      Music: [
+        ['00:00', '03:00', 'Late Night Brass', 'Deep jazz, soul vinyl sets, and acoustic grooves.', 180],
+        ['03:00', '06:00', 'Ambient Frequencies', 'Analog synth sessions and sunrise instrumentals.', 180],
+        ['06:00', '09:00', 'Morning Coffee Acoustic', 'Stripped-back live studio performances.', 180],
+        ['09:00', '12:00', 'Global Beat Curations', 'Handpicked indie music videos and session clips.', 180],
+        ['12:00', '15:00', 'Midday Studio Live', 'Live band rehearsals and producer breakdowns.', 180],
+        ['15:00', '18:00', 'Sunset Groove Sessions', 'Afrobeats, amapiano, and nu-jazz rooftop sets.', 180],
+        ['18:00', '20:00', 'Westlands Rooftop Vinyl Live', 'Continuous analog turntablism and live percussion.', 120],
+        ['20:00', '22:00', 'Headline Concert Film', 'Full-length live concert recording in HD.', 120],
+        ['22:00', '00:00', 'Afterparty Electronic', 'Underground DJ streams and visual projections.', 120],
+      ],
+    };
+
+    const insertSlot = db.prepare(
+      `INSERT INTO channel_schedules
+       (id, channel_id, title, description, start_time, end_time, duration_minutes, day_of_week, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'daily', ?)`
+    );
+
+    for (const ch of channelRows) {
+      const blocks = lineups[ch.category] || lineups.Movies;
+      blocks.forEach(([start, end, title, desc, dur], idx) => {
+        insertSlot.run(`sch_${ch.id}_${idx}`, ch.id, title, desc, start, end, dur, now);
+      });
+    }
+    setConfig('channel_schedules_seeded', '1');
+  } else if (!schedulesAlreadySeeded && schedCount.cnt > 0) {
+    setConfig('channel_schedules_seeded', '1');
   }
 }

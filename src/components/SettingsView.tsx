@@ -2,10 +2,13 @@ import { useEffect, useState } from 'react';
 import { Clapperboard, Download, LogOut, Shield, UserCheck } from 'lucide-react';
 import { apiRequest } from '../api';
 import { usePWAInstall } from '../hooks/usePWAInstall';
-import type { User } from '../types';
+import type { PlayerPreferences, User } from '../types';
+import { getLocalTimezone } from '../utils/schedule';
 
 interface SettingsViewProps {
   user: User | null;
+  preferences: PlayerPreferences;
+  onPreferencesChange: (next: PlayerPreferences) => void;
   onAuthSuccess: (user: User, token: string) => void;
   onUserUpdated: (user: User, token?: string) => void;
   onLogout: () => void;
@@ -15,6 +18,8 @@ interface SettingsViewProps {
 
 export function SettingsView({
   user,
+  preferences,
+  onPreferencesChange,
   onAuthSuccess,
   onUserUpdated,
   onLogout,
@@ -323,7 +328,7 @@ export function SettingsView({
                 ? 'Please wait...'
                 : authMode === 'login'
                 ? 'Sign In to screenit'
-                : 'Create screenit Account (+60 Demo Credits)'}
+                : 'Create screenit Account'}
             </button>
           </form>
 
@@ -460,6 +465,75 @@ export function SettingsView({
           </form>
         </section>
       )}
+
+      {/* Persistent Playback & Broadcast Preferences */}
+      <section className="p-4 rounded-2xl bg-[#161920] border border-white/10 space-y-3">
+        <div>
+          <h2 className="font-display text-sm font-bold text-white">Playback & Broadcast Preferences</h2>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Saved on this device for Live TV playback. Local schedule timezone: {getLocalTimezone()}.
+          </p>
+        </div>
+
+        <div className="divide-y divide-white/8">
+          <label className="py-2.5 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <p className="text-xs font-semibold text-white">Start channels muted</p>
+              <p className="text-[11px] text-slate-400">Prevents sudden audio when opening a live stream.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={preferences.startMuted}
+              onChange={(e) => onPreferencesChange({ ...preferences, startMuted: e.target.checked })}
+              className="accent-teal-400 w-4 h-4 shrink-0"
+            />
+          </label>
+
+          <label className="py-2.5 flex items-center justify-between gap-3 cursor-pointer">
+            <div>
+              <p className="text-xs font-semibold text-white">Auto-hide player controls (3s)</p>
+              <p className="text-[11px] text-slate-400">Hides the channel header and buttons during playback.</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={preferences.autoHideControls}
+              onChange={(e) =>
+                onPreferencesChange({ ...preferences, autoHideControls: e.target.checked })
+              }
+              className="accent-teal-400 w-4 h-4 shrink-0"
+            />
+          </label>
+
+          <div className="py-2.5 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold text-white">Default video framing</p>
+              <p className="text-[11px] text-slate-400">
+                Fit preserves the full frame without cropping portrait or landscape videos.
+              </p>
+            </div>
+            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#0F1115] border border-white/10 shrink-0">
+              <button
+                type="button"
+                onClick={() => onPreferencesChange({ ...preferences, fitMode: 'contain' })}
+                className={`min-h-[34px] px-3 rounded-md text-[11px] font-semibold ${
+                  preferences.fitMode === 'contain' ? 'bg-teal-500 text-slate-950' : 'text-slate-300'
+                }`}
+              >
+                Fit
+              </button>
+              <button
+                type="button"
+                onClick={() => onPreferencesChange({ ...preferences, fitMode: 'cover' })}
+                className={`min-h-[34px] px-3 rounded-md text-[11px] font-semibold ${
+                  preferences.fitMode === 'cover' ? 'bg-teal-500 text-slate-950' : 'text-slate-300'
+                }`}
+              >
+                Fill
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
 
       {/* Install to Phone Home Screen (PWA) */}
       {!isInstalled && (

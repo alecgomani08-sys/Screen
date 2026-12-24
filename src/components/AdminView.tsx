@@ -1,8 +1,21 @@
 import { useEffect, useState } from 'react';
-import { Check, Download, Megaphone, Pencil, Plus, Radio, ShieldAlert, Trash2, X } from 'lucide-react';
+import {
+  CalendarClock,
+  Check,
+  Download,
+  Megaphone,
+  Pencil,
+  Plus,
+  Radio,
+  ShieldAlert,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { apiRequest, formatBytes, getAuthToken } from '../api';
 import type { AdminOverview, AdPlacement, LiveChannel, User, UserRole } from '../types';
+import { ChannelScheduleModal } from './ChannelScheduleModal';
 import { ConnectLiveChannelModal } from './ConnectLiveChannelModal';
+import { MediaManagerView } from './MediaManagerView';
 
 interface AdminViewProps {
   user: User | null;
@@ -14,13 +27,14 @@ interface AdminViewProps {
 export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdated }: AdminViewProps) {
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<'films' | 'channels' | 'ads' | 'users' | 'purchases' | 'categories'>('films');
+  const [tab, setTab] = useState<'films' | 'channels' | 'media' | 'ads' | 'users' | 'categories'>('films');
   const [rejectionNote, setRejectionNote] = useState<Record<string, string>>({});
   const [distributorRejectNote, setDistributorRejectNote] = useState<Record<string, string>>({});
   const [newCategoryName, setNewCategoryName] = useState('');
   const [newCategoryDesc, setNewCategoryDesc] = useState('');
   const [channelModalOpen, setChannelModalOpen] = useState(false);
   const [editingChannel, setEditingChannel] = useState<LiveChannel | null>(null);
+  const [scheduleChannelId, setScheduleChannelId] = useState<string | null>(null);
   const [newAd, setNewAd] = useState({
     sponsorName: '',
     headline: '',
@@ -205,6 +219,34 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
     }
   };
 
+  const SAMPLE_CHANNEL_IDS = new Set([
+    'ch_screenit_cinema',
+    'ch_pulse_news',
+    'ch_arena_sports',
+    'ch_comedy_central_indie',
+    'ch_atlas_docs',
+    'ch_soundstage_live',
+  ]);
+  const hasSampleChannels = (overview?.channels || []).some((ch) => SAMPLE_CHANNEL_IDS.has(ch.id));
+
+  const handleRemoveSampleChannels = async () => {
+    setFeedback(null);
+    try {
+      const res = await apiRequest<{ removed: number }>('/api/admin/channels-samples', {
+        method: 'DELETE',
+      });
+      await loadOverview();
+      await onCatalogChanged();
+      setFeedback(
+        res.removed > 0
+          ? `Removed ${res.removed} sample channel${res.removed === 1 ? '' : 's'}. They will not return on restart.`
+          : 'No sample channels left to remove.'
+      );
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Could not remove sample channels.');
+    }
+  };
+
   const handleAddAd = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
@@ -329,6 +371,7 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
           [
             ['films', 'Movies'],
             ['channels', 'Live TV'],
+            ['media', 'Media Manager'],
             ['ads', 'Ad Campaigns'],
             [
               'users',
@@ -336,7 +379,6 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
                 ? `Users (${pendingDistributorsCount})`
                 : 'Users',
             ],
-            ['purchases', 'Purchases'],
             ['categories', 'Categories'],
           ] as const
         ).map(([key, label]) => (
@@ -384,7 +426,7 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
                     </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    {film.distributorName} · {film.genre} · {film.priceCredits} Credits · Vault{' '}
+                    {film.distributorName} · {film.genre} · Free · Vault{' '}
                     {formatBytes(film.compressionSummary.compressedSizeBytes)}
                   </p>
                 </div>
@@ -492,20 +534,36 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
                 Upload MP4/WebM broadcast loops, paste direct .m3u8 / MP4 stream URLs, or embed YouTube Live & Vimeo channels. Add as many channels as you want.
               </p>
             </div>
-            <button
-              onClick={() => {
-                setEditingChannel(null);
-                setChannelModalOpen(true);
-              }}
-              className="min-h-[42px] px-4 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <Radio className="w-4 h-4" />
-              Add / Upload Live Channel
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {hasSampleChannels && (
+                <button
+                  onClick={() => void handleRemoveSampleChannels()}
+                  className="min-h-[42px] px-3.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-200 font-semibold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Remove Sample Channels
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setEditingChannel(null);
+                  setChannelModalOpen(true);
+                }}
+                className="min-h-[42px] px-4 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Radio className="w-4 h-4" />
+                Add / Upload Live Channel
+              </button>
+            </div>
           </div>
 
           <div className="rounded-2xl bg-[#161920] border border-white/10 divide-y divide-white/8">
-            {(overview.channels || []).map((ch) => (
+            {(overview.channels || []).length === 0 ? (
+              <p className="p-6 text-center text-xs text-slate-400">
+                No channels yet. Click &ldquo;Add / Upload Live Channel&rdquo; above to add your own.
+              </p>
+            ) : (
+              (overview.channels || []).map((ch) => (
               <div key={ch.id} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-white truncate">
@@ -524,6 +582,13 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => setScheduleChannelId(ch.id)}
+                    className="min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold bg-white/10 hover:bg-white/15 text-white flex items-center gap-1"
+                  >
+                    <CalendarClock className="w-3 h-3 text-teal-400" />
+                    Schedule
+                  </button>
                   <button
                     onClick={() => {
                       setEditingChannel(ch);
@@ -563,8 +628,26 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
                   </button>
                 </div>
               </div>
-            ))}
+              ))
+            )}
           </div>
+
+          {scheduleChannelId && (() => {
+            const target = (overview.channels || []).find((c) => c.id === scheduleChannelId);
+            if (!target) return null;
+            return (
+              <ChannelScheduleModal
+                channel={target}
+                canEdit={true}
+                now={new Date()}
+                onClose={() => setScheduleChannelId(null)}
+                onScheduleChanged={async () => {
+                  await loadOverview();
+                  await onCatalogChanged();
+                }}
+              />
+            );
+          })()}
 
           {channelModalOpen && (
             <ConnectLiveChannelModal
@@ -587,6 +670,15 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
             />
           )}
         </div>
+      ) : tab === 'media' ? (
+        <MediaManagerView
+          user={user}
+          channels={overview.channels || []}
+          onChannelsChanged={async () => {
+            await loadOverview();
+            await onCatalogChanged();
+          }}
+        />
       ) : tab === 'ads' ? (
         <div className="space-y-4">
           <form
@@ -705,7 +797,7 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
                       {u.display_name} <span className="text-slate-400 font-normal">· {u.email}</span>
                     </p>
                     <p className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-                      Credits: {u.wallet_credits} · {u.is_active === 1 ? 'Active' : 'Suspended'}
+                      {u.is_active === 1 ? 'Active' : 'Suspended'}
                       {u.company_name ? ` · ${u.company_name}` : ''}
                       {isPendingDistributor
                         ? ' · Distributor Pending'
@@ -778,26 +870,6 @@ export function AdminView({ user, onCatalogChanged, onGoToSettings, onUserUpdate
               </div>
             );
           })}
-        </div>
-      ) : tab === 'purchases' ? (
-        <div className="rounded-2xl bg-[#161920] border border-white/10 divide-y divide-white/8">
-          {overview.purchases.length === 0 ? (
-            <p className="p-5 text-xs text-slate-400 text-center">No purchases recorded yet.</p>
-          ) : (
-            overview.purchases.map((p) => (
-              <div key={p.id} className="p-3.5 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-white truncate">{p.film_title}</p>
-                  <p className="text-[11px] text-slate-400 truncate">
-                    {p.buyer_name} ({p.buyer_email}) · {new Date(p.created_at).toLocaleString()}
-                  </p>
-                </div>
-                <span className="font-mono text-xs font-bold text-teal-400 tabular-nums shrink-0">
-                  {p.credits_paid} cr
-                </span>
-              </div>
-            ))
-          )}
         </div>
       ) : (
         <div className="space-y-4">

@@ -24,7 +24,7 @@ export function LibraryView({
       <div className="p-6 rounded-2xl bg-[#161920] border border-white/10 text-center space-y-3 max-w-md mx-auto mt-4">
         <h1 className="font-display text-lg font-bold text-white">My Movies</h1>
         <p className="text-xs text-slate-400 leading-relaxed">
-          Sign in to view the titles unlocked on your screenit account.
+          Sign in to view the free movies saved on your screenit account.
         </p>
         <button
           onClick={onOpenAuth}
@@ -42,7 +42,7 @@ export function LibraryView({
         <div>
           <h1 className="font-display text-lg sm:text-xl font-bold text-white">My Movies</h1>
           <p className="text-xs text-slate-400">
-            {items.length} {items.length === 1 ? 'film' : 'films'} owned on your account
+            {items.length} {items.length === 1 ? 'movie' : 'movies'} saved on your account
           </p>
         </div>
         <button
@@ -60,7 +60,7 @@ export function LibraryView({
         <div className="p-8 rounded-2xl bg-[#161920] border border-white/10 text-center space-y-3">
           <h2 className="font-display text-base font-semibold text-white">Your library is empty</h2>
           <p className="text-xs text-slate-400 max-w-sm mx-auto">
-            Titles you unlock with wallet credits are recorded here permanently.
+            Every movie on screenit is free. Save any title from Movies to keep it here.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2">
             <button
@@ -107,7 +107,7 @@ export function LibraryView({
 
                 <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-teal-300">
                   <Check className="w-3.5 h-3.5" />
-                  Owned · {item.creditsPaid} cr
+                  Saved · Free
                 </div>
               </div>
             </article>

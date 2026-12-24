@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
-import { db } from './server/db.ts';
+import { db, setConfig } from './server/db.ts';
 import {
   claimAdminPasscodeOnce,
   getAdminBootstrapStatus,
@@ -20,7 +20,21 @@ import {
   type AuthenticatedRequest,
   type UserRole,
 } from './server/auth.ts';
-import { mediaVault, streamVideoWithRange } from './server/mediaVault.ts';
+import { mediaVault, safeResolveInDir, streamVideoWithRange } from './server/mediaVault.ts';
+import {
+  CHUNKS_ROOT_DIR,
+  HLS_ROOT_DIR,
+  OPTIMIZED_DIR,
+  ORIGINALS_DIR,
+  THUMBS_DIR,
+  computeFileSha256,
+  enqueueMediaJob,
+  getMediaGlobalSettings,
+  resumePendingMediaJobs,
+  safeResolveHlsFile,
+  type CompressionPreset,
+  type MediaRendition,
+} from './server/mediaProcessor.ts';
 import { paymentAdapter } from './server/paymentAdapter.ts';
 import { seedDatabaseIfEmpty } from './server/seed.ts';
 import { buildProjectZipBuffer } from './server/zipExport.ts';
@@ -134,6 +148,50 @@ interface AdCampaignRow {
   created_at: string;
 }
 
+interface ChannelScheduleRow {
+  id: string;
+  channel_id: string;
+  title: string;
+  description: string;
+  start_time: string;
+  end_time: string;
+  duration_minutes: number;
+  day_of_week: string;
+  created_at: string;
+}
+
+function serializeScheduleSlot(row: ChannelScheduleRow) {
+  return {
+    id: row.id,
+    channelId: row.channel_id,
+    title: row.title,
+    description: row.description || '',
+    startTime: row.start_time,
+    endTime: row.end_time,
+    durationMinutes: row.duration_minutes,
+    dayOfWeek: row.day_of_week || 'daily',
+    createdAt: row.created_at,
+  };
+}
+
+function parseHHMM(hhmm: string): number {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!match) return -1;
+  const h = Number.parseInt(match[1], 10);
+  const m = Number.parseInt(match[2], 10);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
+  return h * 60 + m;
+}
+
+function calcDurationMinutes(startTime: string, endTime: string): number {
+  const s = parseHHMM(startTime);
+  const e = parseHHMM(endTime);
+  if (s < 0 || e < 0) return 0;
+  if (e > s) return e - s;
+  if (e < s) return 1440 - s + e;
+  return 1440;
+}
+
 function serializeChannel(row: LiveChannelRow) {
   const dur = Math.max(1, row.duration_seconds || 18);
   const liveOffsetSeconds = Math.floor(Date.now() / 1000) % dur;
@@ -141,14 +199,32 @@ function serializeChannel(row: LiveChannelRow) {
     row.source_type === 'url' || row.source_type === 'embed' ? row.source_type : 'upload';
   const externalStreamUrl = row.external_stream_url || '';
   const embedUrl = sourceType === 'embed' ? parseEmbedUrl(externalStreamUrl) : null;
+  const isInternalMediaUrl =
+    sourceType === 'url' && externalStreamUrl.startsWith('/api/media/assets/');
   const streamUrl =
     sourceType === 'url'
-      ? isSafeHttpUrl(externalStreamUrl)
+      ? isInternalMediaUrl || isSafeHttpUrl(externalStreamUrl)
         ? externalStreamUrl
         : ''
       : sourceType === 'embed'
       ? ''
       : `/api/live-channels/${encodeURIComponent(row.id)}/stream`;
+
+  // Real check: never report a channel as LIVE when it has no valid playable source
+  let hasStream = false;
+  if (sourceType === 'embed') {
+    hasStream = Boolean(embedUrl);
+  } else if (sourceType === 'url') {
+    hasStream = Boolean(streamUrl);
+  } else {
+    hasStream = Boolean(row.stream_file_key) && mediaVault.hasTrailer(row.stream_file_key);
+  }
+
+  const scheduleRows = db
+    .prepare(
+      'SELECT * FROM channel_schedules WHERE channel_id = ? ORDER BY start_time ASC, id ASC'
+    )
+    .all(row.id) as unknown as ChannelScheduleRow[];
 
   return {
     id: row.id,
@@ -165,6 +241,7 @@ function serializeChannel(row: LiveChannelRow) {
     embedUrl,
     ownerUserId: row.owner_user_id || null,
     streamUrl,
+    hasStream,
     durationSeconds: dur,
     liveOffsetSeconds,
     posterUrl: row.poster_url || '',
@@ -172,6 +249,137 @@ function serializeChannel(row: LiveChannelRow) {
     isAdSupported: row.is_ad_supported === 1,
     isActive: row.is_active === 1,
     createdAt: row.created_at,
+    schedule: scheduleRows.map(serializeScheduleSlot),
+  };
+}
+
+interface MediaAssetRow {
+  id: string;
+  owner_user_id: string;
+  title: string;
+  original_filename: string;
+  mime_type: string;
+  source_format: string;
+  sha256_hash: string;
+  preset: CompressionPreset;
+  status: 'pending' | 'uploading' | 'processing' | 'completed' | 'failed';
+  progress_percent: number;
+  processing_stage: string;
+  error_message: string;
+  original_size_bytes: number;
+  compressed_size_bytes: number;
+  hls_size_bytes: number;
+  width: number;
+  height: number;
+  duration_seconds: number;
+  video_codec: string;
+  audio_codec: string;
+  original_file_key: string;
+  optimized_file_key: string;
+  hls_dir_key: string;
+  thumbnail_key: string;
+  renditions_json: string;
+  keep_original: number;
+  total_chunks: number;
+  received_chunks: number;
+  attached_channel_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function serializeMediaAsset(row: MediaAssetRow) {
+  let rawRenditions: MediaRendition[] = [];
+  try {
+    rawRenditions = JSON.parse(row.renditions_json || '[]') as MediaRendition[];
+  } catch {
+    rawRenditions = [];
+  }
+  const hasOriginal =
+    Boolean(row.original_file_key) &&
+    (() => {
+      try {
+        return fs.existsSync(safeResolveInDir(ORIGINALS_DIR, row.original_file_key));
+      } catch {
+        return false;
+      }
+    })();
+  const hasOptimized =
+    Boolean(row.optimized_file_key) &&
+    (() => {
+      try {
+        return fs.existsSync(safeResolveInDir(OPTIMIZED_DIR, row.optimized_file_key));
+      } catch {
+        return false;
+      }
+    })();
+  const hasHls =
+    Boolean(row.hls_dir_key) &&
+    (() => {
+      try {
+        return fs.existsSync(path.join(safeResolveInDir(HLS_ROOT_DIR, row.hls_dir_key), 'master.m3u8'));
+      } catch {
+        return false;
+      }
+    })();
+  const hasThumb =
+    Boolean(row.thumbnail_key) &&
+    (() => {
+      try {
+        return fs.existsSync(safeResolveInDir(THUMBS_DIR, row.thumbnail_key));
+      } catch {
+        return false;
+      }
+    })();
+
+  const origBytes = row.original_size_bytes || 0;
+  const compBytes = row.compressed_size_bytes || 0;
+  const savingsPercent =
+    origBytes > 0 && compBytes > 0
+      ? Math.max(0, Math.round((1 - compBytes / origBytes) * 100))
+      : 0;
+
+  return {
+    id: row.id,
+    ownerUserId: row.owner_user_id,
+    title: row.title,
+    originalFilename: row.original_filename,
+    mimeType: row.mime_type,
+    sourceFormat: row.source_format || '',
+    sha256Hash: row.sha256_hash || '',
+    preset: row.preset,
+    status: row.status,
+    progressPercent: row.progress_percent || 0,
+    processingStage: row.processing_stage || '',
+    errorMessage: row.error_message || '',
+    originalSizeBytes: origBytes,
+    compressedSizeBytes: compBytes,
+    hlsSizeBytes: row.hls_size_bytes || 0,
+    savingsPercent,
+    width: row.width || 0,
+    height: row.height || 0,
+    durationSeconds: row.duration_seconds || 0,
+    videoCodec: row.video_codec || '',
+    audioCodec: row.audio_codec || '',
+    hasOriginal,
+    hasOptimized,
+    hasHls,
+    thumbnailUrl: hasThumb ? `/api/media/assets/${encodeURIComponent(row.id)}/thumbnail` : null,
+    streamUrl: hasOptimized
+      ? `/api/media/assets/${encodeURIComponent(row.id)}/stream`
+      : hasOriginal
+      ? `/api/media/assets/${encodeURIComponent(row.id)}/stream`
+      : null,
+    hlsMasterUrl: hasHls ? `/api/media/assets/${encodeURIComponent(row.id)}/hls/master.m3u8` : null,
+    renditions: rawRenditions.map((r) => ({
+      ...r,
+      url: `/api/media/assets/${encodeURIComponent(row.id)}/hls/${r.playlistPath}`,
+    })),
+    keepOriginal: row.keep_original === 1,
+    totalChunks: row.total_chunks || 0,
+    receivedChunks: row.received_chunks || 0,
+    attachedChannelId: row.attached_channel_id || null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -919,6 +1127,689 @@ app.delete('/api/live-channels/:id', requireRole('distributor', 'admin'), (req: 
   }
 });
 
+// ---------- CHANNEL PROGRAMME SCHEDULES (EPG) ----------
+
+app.get('/api/live-channels/:id/schedule', (req, res) => {
+  try {
+    const rows = db
+      .prepare('SELECT * FROM channel_schedules WHERE channel_id = ? ORDER BY start_time ASC, id ASC')
+      .all(req.params.id) as unknown as ChannelScheduleRow[];
+    res.json({ schedule: rows.map(serializeScheduleSlot) });
+  } catch (err) {
+    console.error('Get schedule error:', err);
+    res.status(500).json({ error: 'Unable to load channel schedule.' });
+  }
+});
+
+app.post('/api/live-channels/:id/schedule', requireRole('distributor', 'admin'), (req: AuthenticatedRequest, res) => {
+  try {
+    const channelId = req.params.id;
+    const channel = db
+      .prepare('SELECT id, owner_user_id FROM live_channels WHERE id = ?')
+      .get(channelId) as { id: string; owner_user_id?: string | null } | undefined;
+    if (!channel) {
+      res.status(404).json({ error: 'Channel not found.' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && channel.owner_user_id !== req.user!.id) {
+      res.status(403).json({ error: 'Only the channel owner or administrator can edit this schedule.' });
+      return;
+    }
+
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 280) : '';
+    const startTime = typeof req.body?.startTime === 'string' ? req.body.startTime.trim() : '';
+    const endTime = typeof req.body?.endTime === 'string' ? req.body.endTime.trim() : '';
+    const dayOfWeek = typeof req.body?.dayOfWeek === 'string' && req.body.dayOfWeek.trim()
+      ? req.body.dayOfWeek.trim().slice(0, 32)
+      : 'daily';
+
+    if (!title || title.length < 2) {
+      res.status(400).json({ error: 'Programme title is required (at least 2 characters).' });
+      return;
+    }
+    if (parseHHMM(startTime) < 0 || parseHHMM(endTime) < 0) {
+      res.status(400).json({ error: 'Start and end times must use HH:MM 24-hour format (e.g. 18:00).' });
+      return;
+    }
+    const padHHMM = (t: string) => {
+      const [h, m] = t.split(':');
+      return `${String(Number(h)).padStart(2, '0')}:${String(Number(m)).padStart(2, '0')}`;
+    };
+    const normStart = padHHMM(startTime);
+    const normEnd = padHHMM(endTime);
+    const durationMinutes = calcDurationMinutes(normStart, normEnd);
+    const id = `sch_${crypto.randomBytes(5).toString('hex')}`;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO channel_schedules
+       (id, channel_id, title, description, start_time, end_time, duration_minutes, day_of_week, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, channelId, title, description, normStart, normEnd, durationMinutes, dayOfWeek, now);
+
+    const row = db.prepare('SELECT * FROM channel_schedules WHERE id = ?').get(id) as unknown as ChannelScheduleRow;
+    res.status(201).json({ slot: serializeScheduleSlot(row) });
+  } catch (err) {
+    console.error('Create schedule slot error:', err);
+    res.status(500).json({ error: 'Unable to save scheduled programme.' });
+  }
+});
+
+app.delete(
+  '/api/live-channels/:id/schedule/:slotId',
+  requireRole('distributor', 'admin'),
+  (req: AuthenticatedRequest, res) => {
+    try {
+      const channel = db
+        .prepare('SELECT id, owner_user_id FROM live_channels WHERE id = ?')
+        .get(req.params.id) as { id: string; owner_user_id?: string | null } | undefined;
+      if (!channel) {
+        res.status(404).json({ error: 'Channel not found.' });
+        return;
+      }
+      if (req.user!.role !== 'admin' && channel.owner_user_id !== req.user!.id) {
+        res.status(403).json({ error: 'Only the channel owner or administrator can remove scheduled items.' });
+        return;
+      }
+      db.prepare('DELETE FROM channel_schedules WHERE id = ? AND channel_id = ?').run(
+        req.params.slotId,
+        req.params.id
+      );
+      res.json({ deleted: true });
+    } catch (err) {
+      console.error('Delete schedule slot error:', err);
+      res.status(500).json({ error: 'Unable to remove scheduled programme.' });
+    }
+  }
+);
+
+// ---------- MEDIA COMPRESSION, RESUMABLE UPLOADS & ADAPTIVE HLS ----------
+
+app.get('/api/media/settings', requireRole('distributor', 'admin'), (_req, res) => {
+  res.json({ settings: getMediaGlobalSettings() });
+});
+
+app.patch('/api/media/settings', requireRole('admin'), (req, res) => {
+  try {
+    const current = getMediaGlobalSettings();
+    const keepOriginalFiles =
+      typeof req.body?.keepOriginalFiles === 'boolean'
+        ? req.body.keepOriginalFiles
+        : current.keepOriginalFiles;
+    const defaultPreset: CompressionPreset =
+      req.body?.defaultPreset === 'data_saver' ||
+      req.body?.defaultPreset === 'standard_hd' ||
+      req.body?.defaultPreset === 'high_quality' ||
+      req.body?.defaultPreset === 'original'
+        ? req.body.defaultPreset
+        : current.defaultPreset;
+    setConfig('media_keep_original_files', keepOriginalFiles ? '1' : '0');
+    setConfig('media_default_preset', defaultPreset);
+    res.json({ settings: { keepOriginalFiles, defaultPreset } });
+  } catch (err) {
+    console.error('Media settings update error:', err);
+    res.status(500).json({ error: 'Unable to save media settings.' });
+  }
+});
+
+app.get('/api/media/assets', requireRole('distributor', 'admin'), (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const rows = (
+      user.role === 'admin'
+        ? db.prepare('SELECT * FROM media_assets ORDER BY created_at DESC').all()
+        : db.prepare('SELECT * FROM media_assets WHERE owner_user_id = ? ORDER BY created_at DESC').all(user.id)
+    ) as unknown as MediaAssetRow[];
+
+    const assets = rows.map(serializeMediaAsset);
+    let pendingCount = 0;
+    let uploadingCount = 0;
+    let processingCount = 0;
+    let completedCount = 0;
+    let failedCount = 0;
+    let totalOriginalBytes = 0;
+    let totalCompressedBytes = 0;
+    let totalHlsBytes = 0;
+
+    for (const a of assets) {
+      if (a.status === 'pending') pendingCount += 1;
+      else if (a.status === 'uploading') uploadingCount += 1;
+      else if (a.status === 'processing') processingCount += 1;
+      else if (a.status === 'completed') completedCount += 1;
+      else if (a.status === 'failed') failedCount += 1;
+      totalOriginalBytes += a.originalSizeBytes;
+      totalCompressedBytes += a.compressedSizeBytes || (a.status === 'completed' ? a.originalSizeBytes : 0);
+      totalHlsBytes += a.hlsSizeBytes;
+    }
+
+    const totalSavingsBytes = Math.max(0, totalOriginalBytes - totalCompressedBytes);
+    const totalSavingsPercent =
+      totalOriginalBytes > 0 && totalCompressedBytes > 0
+        ? Math.max(0, Math.round((1 - totalCompressedBytes / totalOriginalBytes) * 100))
+        : 0;
+
+    res.json({
+      assets,
+      settings: getMediaGlobalSettings(),
+      stats: {
+        pendingCount,
+        uploadingCount,
+        processingCount,
+        completedCount,
+        failedCount,
+        totalOriginalBytes,
+        totalCompressedBytes,
+        totalHlsBytes,
+        totalSavingsBytes,
+        totalSavingsPercent,
+      },
+    });
+  } catch (err) {
+    console.error('List media assets error:', err);
+    res.status(500).json({ error: 'Unable to load media library.' });
+  }
+});
+
+app.post('/api/media/uploads/init', requireRole('distributor', 'admin'), (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim().slice(0, 180) : '';
+    const title = typeof req.body?.title === 'string' && req.body.title.trim()
+      ? req.body.title.trim().slice(0, 120)
+      : filename.replace(/\.[^.]+$/, '') || 'Untitled Video';
+    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().slice(0, 64) : 'video/mp4';
+    const originalSizeBytes = Math.max(0, Number.parseInt(String(req.body?.fileSize || '0'), 10) || 0);
+    const totalChunks = Math.max(1, Math.min(2000, Number.parseInt(String(req.body?.totalChunks || '1'), 10) || 1));
+    const sha256Hash =
+      typeof req.body?.sha256Hash === 'string' && /^[a-f0-9]{64}$/i.test(req.body.sha256Hash.trim())
+        ? req.body.sha256Hash.trim().toLowerCase()
+        : '';
+    const settings = getMediaGlobalSettings();
+    const preset: CompressionPreset =
+      req.body?.preset === 'data_saver' ||
+      req.body?.preset === 'standard_hd' ||
+      req.body?.preset === 'high_quality' ||
+      req.body?.preset === 'original'
+        ? req.body.preset
+        : settings.defaultPreset;
+    const keepOriginal =
+      typeof req.body?.keepOriginal === 'boolean'
+        ? req.body.keepOriginal
+          ? 1
+          : 0
+        : settings.keepOriginalFiles
+        ? 1
+        : 0;
+    const attachedChannelId =
+      typeof req.body?.attachChannelId === 'string' && req.body.attachChannelId.trim()
+        ? req.body.attachChannelId.trim()
+        : null;
+
+    if (!filename) {
+      res.status(400).json({ error: 'Filename is required.' });
+      return;
+    }
+    if (originalSizeBytes > 500 * 1024 * 1024) {
+      res.status(400).json({ error: 'Maximum file size is 500 MB per upload.' });
+      return;
+    }
+    const lower = filename.toLowerCase();
+    const validExt =
+      lower.endsWith('.mp4') ||
+      lower.endsWith('.mov') ||
+      lower.endsWith('.webm') ||
+      lower.endsWith('.m4v') ||
+      lower.endsWith('.mkv');
+    if (!validExt && !mimeType.startsWith('video/')) {
+      res.status(400).json({ error: 'Unsupported format. Please select an MP4, MOV, WebM, or M4V video.' });
+      return;
+    }
+
+    // Deduplicate against already completed identical file (by SHA-256)
+    if (sha256Hash) {
+      const existingDup = db
+        .prepare("SELECT * FROM media_assets WHERE sha256_hash = ? AND status = 'completed' LIMIT 1")
+        .get(sha256Hash) as unknown as MediaAssetRow | undefined;
+      if (existingDup) {
+        res.json({
+          duplicate: true,
+          uploadId: existingDup.id,
+          asset: serializeMediaAsset(existingDup),
+          receivedChunks: [],
+        });
+        return;
+      }
+    }
+
+    const id = `med_${crypto.randomBytes(6).toString('hex')}`;
+    const chunkDir = safeResolveInDir(CHUNKS_ROOT_DIR, id);
+    fs.mkdirSync(chunkDir, { recursive: true });
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO media_assets
+       (id, owner_user_id, title, original_filename, mime_type, source_format, sha256_hash, preset,
+        status, progress_percent, processing_stage, error_message, original_size_bytes, compressed_size_bytes,
+        hls_size_bytes, width, height, duration_seconds, video_codec, audio_codec, original_file_key,
+        optimized_file_key, hls_dir_key, thumbnail_key, renditions_json, keep_original, total_chunks,
+        received_chunks, attached_channel_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'uploading', 0, 'Waiting for upload chunks', '', ?, 0, 0, 0, 0, 0, '', '', '', '', '', '', '[]', ?, ?, 0, ?, ?, ?)`
+    ).run(
+      id,
+      user.id,
+      title,
+      filename,
+      mimeType,
+      path.extname(lower).replace('.', ''),
+      sha256Hash,
+      preset,
+      originalSizeBytes,
+      keepOriginal,
+      totalChunks,
+      attachedChannelId,
+      now,
+      now
+    );
+
+    const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(id) as unknown as MediaAssetRow;
+    res.status(201).json({
+      duplicate: false,
+      uploadId: id,
+      asset: serializeMediaAsset(row),
+      receivedChunks: [],
+    });
+  } catch (err) {
+    console.error('Upload init error:', err);
+    res.status(500).json({ error: 'Unable to start upload session.' });
+  }
+});
+
+app.post(
+  '/api/media/uploads/:id/chunk',
+  requireRole('distributor', 'admin'),
+  express.raw({ type: 'application/octet-stream', limit: '8mb' }),
+  (req: AuthenticatedRequest, res) => {
+    try {
+      const assetId = req.params.id;
+      const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(assetId) as
+        | MediaAssetRow
+        | undefined;
+      if (!row) {
+        res.status(404).json({ error: 'Upload session not found.' });
+        return;
+      }
+      if (req.user!.role !== 'admin' && row.owner_user_id !== req.user!.id) {
+        res.status(403).json({ error: 'You do not have permission to upload to this session.' });
+        return;
+      }
+
+      const chunkIndex = Number.parseInt(String(req.headers['x-chunk-index'] || '-1'), 10);
+      const totalChunks = Math.max(1, Number.parseInt(String(req.headers['x-chunk-total'] || row.total_chunks), 10) || row.total_chunks);
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+        res.status(400).json({ error: 'Invalid chunk index.' });
+        return;
+      }
+      const chunkBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (chunkBuffer.length === 0) {
+        res.status(400).json({ error: 'Empty chunk payload.' });
+        return;
+      }
+
+      const chunkDir = safeResolveInDir(CHUNKS_ROOT_DIR, assetId);
+      if (!fs.existsSync(chunkDir)) fs.mkdirSync(chunkDir, { recursive: true });
+      const chunkPath = safeResolveInDir(chunkDir, `chunk_${String(chunkIndex).padStart(5, '0')}.part`);
+      fs.writeFileSync(chunkPath, chunkBuffer);
+
+      const receivedFiles = fs.readdirSync(chunkDir).filter((f) => f.endsWith('.part')).length;
+      const pct = Math.min(99, Math.round((receivedFiles / totalChunks) * 100));
+      db.prepare(
+        `UPDATE media_assets
+         SET status = 'uploading', received_chunks = ?, total_chunks = ?, progress_percent = ?,
+             processing_stage = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        receivedFiles,
+        totalChunks,
+        pct,
+        `Uploading chunk ${receivedFiles}/${totalChunks}`,
+        new Date().toISOString(),
+        assetId
+      );
+
+      res.json({ ok: true, chunkIndex, receivedChunks: receivedFiles, totalChunks, progressPercent: pct });
+    } catch (err) {
+      console.error('Upload chunk error:', err);
+      res.status(500).json({ error: 'Failed to store upload chunk.' });
+    }
+  }
+);
+
+app.post('/api/media/uploads/:id/complete', requireRole('distributor', 'admin'), async (req: AuthenticatedRequest, res) => {
+  try {
+    const assetId = req.params.id;
+    const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(assetId) as
+      | MediaAssetRow
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Upload session not found.' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && row.owner_user_id !== req.user!.id) {
+      res.status(403).json({ error: 'Permission denied.' });
+      return;
+    }
+
+    const chunkDir = safeResolveInDir(CHUNKS_ROOT_DIR, assetId);
+    if (!fs.existsSync(chunkDir)) {
+      res.status(400).json({ error: 'Uploaded chunks are missing. Please retry upload.' });
+      return;
+    }
+
+    const extMatch = path.extname(row.original_filename.toLowerCase());
+    const safeExt = ['.mp4', '.mov', '.webm', '.m4v', '.mkv'].includes(extMatch) ? extMatch : '.mp4';
+    const originalKey = `${assetId}_orig${safeExt}`;
+    const originalPath = safeResolveInDir(ORIGINALS_DIR, originalKey);
+
+    const writeStream = fs.createWriteStream(originalPath);
+    for (let i = 0; i < row.total_chunks; i += 1) {
+      const partPath = safeResolveInDir(chunkDir, `chunk_${String(i).padStart(5, '0')}.part`);
+      if (!fs.existsSync(partPath)) {
+        writeStream.destroy();
+        res.status(400).json({ error: `Missing chunk ${i + 1} of ${row.total_chunks}. Resume upload to finish.` });
+        return;
+      }
+      const data = await fs.promises.readFile(partPath);
+      await new Promise<void>((resolve, reject) => {
+        writeStream.write(data, (err) => (err ? reject(err) : resolve()));
+      });
+    }
+    await new Promise<void>((resolve, reject) => {
+      writeStream.end((err?: Error | null) => (err ? reject(err) : resolve()));
+    });
+
+    const stat = await fs.promises.stat(originalPath);
+    const sha256Hash = await computeFileSha256(originalPath);
+
+    // Check duplicate against completed assets before running expensive FFmpeg transcode
+    const dup = db
+      .prepare("SELECT * FROM media_assets WHERE sha256_hash = ? AND status = 'completed' AND id != ? LIMIT 1")
+      .get(sha256Hash, assetId) as unknown as MediaAssetRow | undefined;
+    if (dup) {
+      if (fs.existsSync(originalPath)) fs.unlinkSync(originalPath);
+      if (fs.existsSync(chunkDir)) fs.rmSync(chunkDir, { recursive: true, force: true });
+      db.prepare('DELETE FROM media_assets WHERE id = ?').run(assetId);
+      res.json({ duplicate: true, asset: serializeMediaAsset(dup) });
+      return;
+    }
+
+    if (fs.existsSync(chunkDir)) fs.rmSync(chunkDir, { recursive: true, force: true });
+
+    db.prepare(
+      `UPDATE media_assets
+       SET status = 'pending', original_file_key = ?, original_size_bytes = ?, sha256_hash = ?,
+           progress_percent = 5, processing_stage = 'Queued for FFmpeg processing', error_message = '',
+           updated_at = ?
+       WHERE id = ?`
+    ).run(originalKey, stat.size, sha256Hash, new Date().toISOString(), assetId);
+
+    enqueueMediaJob(assetId);
+    const updated = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(assetId) as unknown as MediaAssetRow;
+    res.status(202).json({ duplicate: false, asset: serializeMediaAsset(updated) });
+  } catch (err) {
+    console.error('Upload complete error:', err);
+    res.status(500).json({ error: 'Failed to finalize upload.' });
+  }
+});
+
+app.post('/api/media/uploads/:id/retry', requireRole('distributor', 'admin'), (req: AuthenticatedRequest, res) => {
+  try {
+    const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.id) as
+      | MediaAssetRow
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Media asset not found.' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && row.owner_user_id !== req.user!.id) {
+      res.status(403).json({ error: 'Permission denied.' });
+      return;
+    }
+    if (!row.original_file_key || !fs.existsSync(safeResolveInDir(ORIGINALS_DIR, row.original_file_key))) {
+      res.status(400).json({ error: 'Original file is no longer on disk. Please upload the video again.' });
+      return;
+    }
+    db.prepare(
+      `UPDATE media_assets
+       SET status = 'pending', progress_percent = 5, processing_stage = 'Re-queued for processing',
+           error_message = '', updated_at = ?
+       WHERE id = ?`
+    ).run(new Date().toISOString(), row.id);
+    enqueueMediaJob(row.id);
+    const updated = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(row.id) as unknown as MediaAssetRow;
+    res.json({ asset: serializeMediaAsset(updated) });
+  } catch (err) {
+    console.error('Retry media error:', err);
+    res.status(500).json({ error: 'Unable to retry processing.' });
+  }
+});
+
+app.post('/api/media/assets/:id/attach-channel', requireRole('distributor', 'admin'), (req: AuthenticatedRequest, res) => {
+  try {
+    const asset = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.id) as
+      | MediaAssetRow
+      | undefined;
+    if (!asset || asset.status !== 'completed') {
+      res.status(400).json({ error: 'Only completed processed videos can be attached to a Live TV channel.' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && asset.owner_user_id !== req.user!.id) {
+      res.status(403).json({ error: 'Permission denied.' });
+      return;
+    }
+    const channelId = typeof req.body?.channelId === 'string' ? req.body.channelId.trim() : '';
+    const ch = db.prepare('SELECT id, owner_user_id FROM live_channels WHERE id = ?').get(channelId) as
+      | { id: string; owner_user_id?: string | null }
+      | undefined;
+    if (!ch) {
+      res.status(404).json({ error: 'Target Live TV channel not found.' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && ch.owner_user_id !== req.user!.id) {
+      res.status(403).json({ error: 'You do not own this Live TV channel.' });
+      return;
+    }
+
+    const streamUrl = `/api/media/assets/${encodeURIComponent(asset.id)}/stream`;
+    const thumbUrl = asset.thumbnail_key
+      ? `/api/media/assets/${encodeURIComponent(asset.id)}/thumbnail`
+      : '';
+    db.prepare(
+      `UPDATE live_channels
+       SET source_type = 'url', external_stream_url = ?, duration_seconds = ?, poster_url = ?, is_active = 1
+       WHERE id = ?`
+    ).run(streamUrl, Math.max(10, Math.round(asset.duration_seconds || 60)), thumbUrl, ch.id);
+
+    db.prepare('UPDATE media_assets SET attached_channel_id = ?, updated_at = ? WHERE id = ?').run(
+      ch.id,
+      new Date().toISOString(),
+      asset.id
+    );
+
+    const updatedCh = db.prepare('SELECT * FROM live_channels WHERE id = ?').get(ch.id) as unknown as LiveChannelRow;
+    res.json({ channel: serializeChannel(updatedCh) });
+  } catch (err) {
+    console.error('Attach asset error:', err);
+    res.status(500).json({ error: 'Unable to attach media to channel.' });
+  }
+});
+
+app.delete('/api/media/assets/:id/original', requireRole('admin'), (req, res) => {
+  try {
+    const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.id) as
+      | MediaAssetRow
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Media asset not found.' });
+      return;
+    }
+    // Never delete the only valid playback copy!
+    const hasOpt =
+      Boolean(row.optimized_file_key) &&
+      fs.existsSync(safeResolveInDir(OPTIMIZED_DIR, row.optimized_file_key));
+    const hasHls =
+      Boolean(row.hls_dir_key) &&
+      fs.existsSync(path.join(safeResolveInDir(HLS_ROOT_DIR, row.hls_dir_key), 'master.m3u8'));
+    if (row.status !== 'completed' || (!hasOpt && !hasHls)) {
+      res.status(400).json({
+        error: 'Cannot delete the original file because no validated optimized playback copy exists yet.',
+      });
+      return;
+    }
+    if (row.original_file_key) {
+      const origPath = safeResolveInDir(ORIGINALS_DIR, row.original_file_key);
+      if (fs.existsSync(origPath)) fs.unlinkSync(origPath);
+    }
+    db.prepare("UPDATE media_assets SET original_file_key = '', updated_at = ? WHERE id = ?").run(
+      new Date().toISOString(),
+      row.id
+    );
+    const updated = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(row.id) as unknown as MediaAssetRow;
+    res.json({ asset: serializeMediaAsset(updated) });
+  } catch (err) {
+    console.error('Delete original error:', err);
+    res.status(500).json({ error: 'Unable to delete original file.' });
+  }
+});
+
+app.delete('/api/media/assets/:id', requireRole('distributor', 'admin'), (req: AuthenticatedRequest, res) => {
+  try {
+    const row = db.prepare('SELECT * FROM media_assets WHERE id = ?').get(req.params.id) as
+      | MediaAssetRow
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Media asset not found.' });
+      return;
+    }
+    if (req.user!.role !== 'admin' && row.owner_user_id !== req.user!.id) {
+      res.status(403).json({ error: 'Permission denied.' });
+      return;
+    }
+
+    const safeUnlink = (dir: string, key: string) => {
+      if (!key) return;
+      try {
+        const p = safeResolveInDir(dir, key);
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    };
+    safeUnlink(ORIGINALS_DIR, row.original_file_key);
+    safeUnlink(OPTIMIZED_DIR, row.optimized_file_key);
+    safeUnlink(THUMBS_DIR, row.thumbnail_key);
+    if (row.hls_dir_key) {
+      try {
+        const hlsDir = safeResolveInDir(HLS_ROOT_DIR, row.hls_dir_key);
+        if (fs.existsSync(hlsDir)) fs.rmSync(hlsDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      const chunkDir = safeResolveInDir(CHUNKS_ROOT_DIR, row.id);
+      if (fs.existsSync(chunkDir)) fs.rmSync(chunkDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+
+    db.prepare('DELETE FROM media_assets WHERE id = ?').run(row.id);
+    res.json({ deleted: true });
+  } catch (err) {
+    console.error('Delete media asset error:', err);
+    res.status(500).json({ error: 'Unable to delete media asset.' });
+  }
+});
+
+app.get('/api/media/assets/:id/thumbnail', (req, res) => {
+  try {
+    const row = db.prepare('SELECT thumbnail_key FROM media_assets WHERE id = ?').get(req.params.id) as
+      | { thumbnail_key: string }
+      | undefined;
+    if (!row || !row.thumbnail_key) {
+      res.status(404).end();
+      return;
+    }
+    const thumbPath = safeResolveInDir(THUMBS_DIR, row.thumbnail_key);
+    if (!fs.existsSync(thumbPath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(thumbPath);
+  } catch {
+    res.status(400).end();
+  }
+});
+
+app.get('/api/media/assets/:id/stream', async (req, res) => {
+  try {
+    const row = db
+      .prepare('SELECT optimized_file_key, original_file_key FROM media_assets WHERE id = ?')
+      .get(req.params.id) as { optimized_file_key: string; original_file_key: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Media stream not found.' });
+      return;
+    }
+    let filePath = '';
+    if (row.optimized_file_key) {
+      const candidate = safeResolveInDir(OPTIMIZED_DIR, row.optimized_file_key);
+      if (fs.existsSync(candidate)) filePath = candidate;
+    }
+    if (!filePath && row.original_file_key) {
+      const candidate = safeResolveInDir(ORIGINALS_DIR, row.original_file_key);
+      if (fs.existsSync(candidate)) filePath = candidate;
+    }
+    if (!filePath) {
+      res.status(404).json({ error: 'Media playback file unavailable.' });
+      return;
+    }
+    await streamVideoWithRange(req, res, filePath);
+  } catch (err) {
+    console.error('Media stream error:', err);
+    res.status(500).json({ error: 'Failed to stream media asset.' });
+  }
+});
+
+app.get('/api/media/assets/:id/hls/*', (req, res) => {
+  try {
+    const row = db.prepare('SELECT hls_dir_key FROM media_assets WHERE id = ?').get(req.params.id) as
+      | { hls_dir_key: string }
+      | undefined;
+    if (!row || !row.hls_dir_key) {
+      res.status(404).end();
+      return;
+    }
+    const subpath = (req.params as Record<string, string>)[0] || 'master.m3u8';
+    const filePath = safeResolveHlsFile(row.hls_dir_key, subpath);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).end();
+      return;
+    }
+    if (filePath.endsWith('.m3u8')) {
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'no-cache');
+    } else if (filePath.endsWith('.ts')) {
+      res.setHeader('Content-Type', 'video/mp2t');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+    }
+    res.sendFile(filePath);
+  } catch {
+    res.status(400).end();
+  }
+});
+
 // ---------- AD-SUPPORTED ENGINE (AVOD) ----------
 
 app.get('/api/ads/serve', (req, res) => {
@@ -1116,58 +2007,28 @@ app.post('/api/films/:id/purchase', requireAuth, async (req: AuthenticatedReques
     }
 
     const now = new Date().toISOString();
-    const txId = `tx_${crypto.randomBytes(6).toString('hex')}`;
+    const txId = `tx_free_${crypto.randomBytes(6).toString('hex')}`;
     const purchaseId = `pur_${crypto.randomBytes(6).toString('hex')}`;
-    const refCode = `PUR-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-    // Restore playable film from compressed vault archive upon purchase completion
+    // Restore playable film from compressed vault archive when added to My Movies
     await mediaVault.restoreMovieForPlayback(film.movie_compressed_key);
     const restoredAt = new Date().toISOString();
 
-    let updatedBalance = 0;
-    db.exec('BEGIN');
-    try {
-      const freshUser = db.prepare('SELECT wallet_credits FROM users WHERE id = ?').get(user.id) as {
-        wallet_credits: number;
-      };
-      if (freshUser.wallet_credits < film.price_credits) {
-        db.exec('ROLLBACK');
-        res.status(402).json({
-          error: `Insufficient credits. You need ${film.price_credits} credits (balance: ${freshUser.wallet_credits}).`,
-        });
-        return;
-      }
-
-      updatedBalance = freshUser.wallet_credits - film.price_credits;
-      db.prepare('UPDATE users SET wallet_credits = ? WHERE id = ?').run(updatedBalance, user.id);
-
-      db.prepare(
-        `INSERT INTO wallet_transactions
-         (id, user_id, type, amount_credits, balance_after, description, provider, reference_code, film_id, created_at)
-         VALUES (?, ?, 'purchase', ?, ?, ?, 'demo_credit_adapter', ?, ?, ?)`
-      ).run(txId, user.id, -film.price_credits, updatedBalance, `Purchased "${film.title}"`, refCode, film.id, now);
-
-      db.prepare(
-        `INSERT INTO purchases (id, user_id, film_id, credits_paid, transaction_id, restored_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).run(purchaseId, user.id, film.id, film.price_credits, txId, restoredAt, now);
-
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    db.prepare(
+      `INSERT INTO purchases (id, user_id, film_id, credits_paid, transaction_id, restored_at, created_at)
+       VALUES (?, ?, ?, 0, ?, ?, ?)`
+    ).run(purchaseId, user.id, film.id, txId, restoredAt, now);
 
     res.status(201).json({
       purchaseId,
       filmId: film.id,
-      balance: updatedBalance,
+      balance: 0,
       restoredAt,
-      message: `"${film.title}" restored from compressed vault and added to My Movies.`,
+      message: `"${film.title}" saved to My Movies for free.`,
     });
   } catch (err) {
-    console.error('Purchase error:', err);
-    res.status(500).json({ error: 'Purchase could not be completed.' });
+    console.error('Save movie error:', err);
+    res.status(500).json({ error: 'Could not save this movie to your library.' });
   }
 });
 
@@ -1284,7 +2145,7 @@ app.post(
       const director = typeof req.body?.director === 'string' ? req.body.director.trim() : user.displayName;
       const country = typeof req.body?.country === 'string' ? req.body.country.trim() : 'International';
       const releaseYear = Number.parseInt(String(req.body?.releaseYear || '2026'), 10) || 2026;
-      const priceCredits = Number.parseInt(String(req.body?.priceCredits || '30'), 10);
+      const priceCredits = 0;
 
       if (!title || title.length < 2 || title.length > 100) {
         res.status(400).json({ error: 'Film title must be between 2 and 100 characters.' });
@@ -1300,10 +2161,6 @@ app.post(
       }
       if (!genre) {
         res.status(400).json({ error: 'Please select or enter a genre.' });
-        return;
-      }
-      if (!Number.isInteger(priceCredits) || priceCredits < 5 || priceCredits > 1000) {
-        res.status(400).json({ error: 'Price must be between 5 and 1,000 credits.' });
         return;
       }
 
@@ -1744,11 +2601,41 @@ app.patch('/api/admin/channels/:id', requireRole('admin'), (req, res) => {
 
 app.delete('/api/admin/channels/:id', requireRole('admin'), (req, res) => {
   try {
+    db.prepare('DELETE FROM channel_schedules WHERE channel_id = ?').run(req.params.id);
     db.prepare('DELETE FROM live_channels WHERE id = ?').run(req.params.id);
+    setConfig('live_channels_seeded', '1');
+    setConfig('channel_schedules_seeded', '1');
     res.json({ deleted: true });
   } catch (err) {
     console.error('Delete channel error:', err);
     res.status(500).json({ error: 'Unable to delete live channel.' });
+  }
+});
+
+app.delete('/api/admin/channels-samples', requireRole('admin'), (_req, res) => {
+  try {
+    const sampleIds = [
+      'ch_screenit_cinema',
+      'ch_pulse_news',
+      'ch_arena_sports',
+      'ch_comedy_central_indie',
+      'ch_atlas_docs',
+      'ch_soundstage_live',
+    ];
+    let removed = 0;
+    const delSched = db.prepare('DELETE FROM channel_schedules WHERE channel_id = ?');
+    const delCh = db.prepare('DELETE FROM live_channels WHERE id = ?');
+    for (const id of sampleIds) {
+      delSched.run(id);
+      const info = delCh.run(id);
+      removed += Number(info.changes);
+    }
+    setConfig('live_channels_seeded', '1');
+    setConfig('channel_schedules_seeded', '1');
+    res.json({ deleted: true, removed });
+  } catch (err) {
+    console.error('Remove sample channels error:', err);
+    res.status(500).json({ error: 'Unable to remove sample channels.' });
   }
 });
 
@@ -1840,6 +2727,7 @@ app.get('/api/admin/export-zip', requireRole('admin'), (_req, res) => {
 
 async function startServer(): Promise<void> {
   await seedDatabaseIfEmpty();
+  resumePendingMediaJobs();
 
   const publicDir = path.resolve(process.cwd(), 'public');
   app.use(

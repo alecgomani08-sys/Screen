@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Radio, Store } from 'lucide-react';
 import type { AdCampaign, Film, LiveChannel } from '../types';
+import { resolveChannelSchedule } from '../utils/schedule';
 import { FilmPosterArtwork } from './ScreenBrand';
 import { SponsorBanner } from './SponsorBanner';
 
@@ -29,7 +30,13 @@ export function HomeView({
 }: HomeViewProps) {
   const [bannerIndex, setBannerIndex] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
+  const [now, setNow] = useState<Date>(() => new Date());
   const dragStartXRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(new Date()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const safeBanners = featuredBanners.length > 0 ? featuredBanners : [];
 
@@ -143,7 +150,7 @@ export function HomeView({
                   onClick={() => onSelectFilm(activeBanner)}
                   className="min-h-[40px] sm:min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-white font-semibold text-xs whitespace-nowrap shrink-0 transition-colors"
                 >
-                  {ownedFilmIds.includes(activeBanner.id) ? 'Owned · Details' : 'View Details'}
+                  {ownedFilmIds.includes(activeBanner.id) ? 'Saved · Details' : 'View Details'}
                 </button>
               </div>
 
@@ -185,33 +192,51 @@ export function HomeView({
           </div>
 
           <div className="flex gap-3 overflow-x-auto snap-x snap-mandatory no-scrollbar pb-1">
-            {liveChannels.map((ch) => (
-              <button
-                key={ch.id}
-                onClick={() => onOpenLiveTV(ch.id)}
-                className="snap-start shrink-0 w-[230px] sm:w-[250px] text-left p-3.5 rounded-xl bg-[#161920] hover:bg-[#1C2029] border border-white/8 hover:border-teal-500/40 transition-colors flex flex-col justify-between gap-2.5"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] font-bold text-teal-400 tabular-nums">
-                    CH {ch.channelNumber} · {ch.category}
+            {liveChannels.map((ch) => {
+              const sched = resolveChannelSchedule(ch, now);
+              const current = sched.current;
+              const next = sched.next;
+              return (
+                <button
+                  key={ch.id}
+                  onClick={() => onOpenLiveTV(ch.id)}
+                  className="snap-start shrink-0 w-[240px] sm:w-[260px] text-left p-3.5 rounded-xl bg-[#161920] hover:bg-[#1C2029] border border-white/8 hover:border-teal-500/40 transition-colors flex flex-col justify-between gap-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-bold text-teal-400 tabular-nums truncate">
+                      CH {ch.channelNumber} · {ch.category}
+                    </span>
+                    {ch.hasStream ? (
+                      <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold shrink-0">
+                        LIVE
+                      </span>
+                    ) : (
+                      <span className="px-1.5 py-0.5 rounded bg-white/10 text-slate-400 text-[10px] font-semibold shrink-0">
+                        Off Air
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-0.5">
+                    <h3 className="font-display text-sm font-bold text-white truncate">{ch.name}</h3>
+                    <p className="text-xs text-slate-200 truncate">
+                      {current ? current.title : ch.nowPlayingTitle}
+                    </p>
+                    {current && (
+                      <p className="text-[10px] font-mono text-teal-300 tabular-nums">
+                        {current.startTime} – {current.endTime} · {sched.remainingMinutes}m left
+                      </p>
+                    )}
+                    <p className="text-[11px] text-slate-500 truncate">
+                      Next: {next ? `${next.startTime} · ${next.title}` : `${ch.upNextTime}: ${ch.upNextTitle}`}
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-teal-300">
+                    <Radio className="w-3 h-3" />
+                    {ch.hasStream ? 'Watch Live' : 'View Schedule'}
                   </span>
-                  <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
-                    LIVE
-                  </span>
-                </div>
-                <div className="space-y-0.5">
-                  <h3 className="font-display text-sm font-bold text-white truncate">{ch.name}</h3>
-                  <p className="text-xs text-slate-300 truncate">{ch.nowPlayingTitle}</p>
-                  <p className="text-[11px] text-slate-500 truncate">
-                    {ch.upNextTime}: {ch.upNextTitle}
-                  </p>
-                </div>
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-teal-300">
-                  <Radio className="w-3 h-3" />
-                  Tune In Live
-                </span>
-              </button>
-            ))}
+                </button>
+              );
+            })}
           </div>
         </section>
       )}
@@ -264,7 +289,7 @@ export function HomeView({
                   onClick={() => onSelectFilm(film)}
                   className="w-full min-h-[38px] px-2.5 rounded-lg bg-white/8 hover:bg-teal-500 hover:text-slate-950 text-slate-200 text-[11px] font-semibold flex items-center justify-center transition-colors"
                 >
-                  {ownedFilmIds.includes(film.id) ? 'Owned' : 'View Details'}
+                  {ownedFilmIds.includes(film.id) ? 'Saved' : 'Free · Details'}
                 </button>
               </div>
             </article>

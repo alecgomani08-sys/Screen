@@ -162,6 +162,18 @@ export interface AdminPurchaseRow {
 
 export type LiveSourceType = 'upload' | 'url' | 'embed';
 
+export interface ProgrammeSlot {
+  id: string;
+  channelId: string;
+  title: string;
+  description: string;
+  startTime: string; // HH:MM (24-hour local broadcast time)
+  endTime: string; // HH:MM (24-hour local broadcast time; supports overnight wrap)
+  durationMinutes: number;
+  dayOfWeek: string; // 'daily' or comma-separated 0..6
+  createdAt: string;
+}
+
 export interface LiveChannel {
   id: string;
   channelNumber: number;
@@ -177,6 +189,7 @@ export interface LiveChannel {
   embedUrl: string | null;
   ownerUserId: string | null;
   streamUrl: string;
+  hasStream: boolean;
   durationSeconds: number;
   liveOffsetSeconds: number;
   posterUrl: string;
@@ -184,6 +197,13 @@ export interface LiveChannel {
   isAdSupported: boolean;
   isActive: boolean;
   createdAt: string;
+  schedule: ProgrammeSlot[];
+}
+
+export interface PlayerPreferences {
+  startMuted: boolean;
+  fitMode: 'contain' | 'cover';
+  autoHideControls: boolean;
 }
 
 export type AdPlacement = 'preroll' | 'midroll' | 'banner';
@@ -216,5 +236,76 @@ export interface AdminOverview {
     total_films: number;
     total_original_bytes: number;
     total_compressed_bytes: number;
+  };
+}
+
+export type CompressionPreset = 'data_saver' | 'standard_hd' | 'high_quality' | 'original';
+export type MediaAssetStatus = 'pending' | 'uploading' | 'processing' | 'completed' | 'failed';
+
+export interface MediaRendition {
+  label: string;
+  height: number;
+  width: number;
+  bandwidth: number;
+  playlistPath: string;
+  url: string;
+}
+
+export interface MediaAsset {
+  id: string;
+  ownerUserId: string;
+  title: string;
+  originalFilename: string;
+  mimeType: string;
+  sourceFormat: string;
+  sha256Hash: string;
+  preset: CompressionPreset;
+  status: MediaAssetStatus;
+  progressPercent: number;
+  processingStage: string;
+  errorMessage: string;
+  originalSizeBytes: number;
+  compressedSizeBytes: number;
+  hlsSizeBytes: number;
+  savingsPercent: number;
+  width: number;
+  height: number;
+  durationSeconds: number;
+  videoCodec: string;
+  audioCodec: string;
+  hasOriginal: boolean;
+  hasOptimized: boolean;
+  hasHls: boolean;
+  thumbnailUrl: string | null;
+  streamUrl: string | null;
+  hlsMasterUrl: string | null;
+  renditions: MediaRendition[];
+  keepOriginal: boolean;
+  totalChunks: number;
+  receivedChunks: number;
+  attachedChannelId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MediaSettings {
+  keepOriginalFiles: boolean;
+  defaultPreset: CompressionPreset;
+}
+
+export interface MediaDashboardResponse {
+  assets: MediaAsset[];
+  settings: MediaSettings;
+  stats: {
+    pendingCount: number;
+    uploadingCount: number;
+    processingCount: number;
+    completedCount: number;
+    failedCount: number;
+    totalOriginalBytes: number;
+    totalCompressedBytes: number;
+    totalHlsBytes: number;
+    totalSavingsBytes: number;
+    totalSavingsPercent: number;
   };
 }
