@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Clapperboard, Home, Radio, Settings } from 'lucide-react';
+import { Clapperboard, Home, Loader2, Radio, RotateCw, Settings } from 'lucide-react';
 import { apiRequest, setAuthToken } from './api';
 import { AdminView } from './components/AdminView';
 import { DistributorView } from './components/DistributorView';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FilmDetailSheet } from './components/FilmDetailSheet';
 import { HomeView } from './components/HomeView';
 import { LibraryView } from './components/LibraryView';
@@ -10,6 +11,11 @@ import { LiveTVView } from './components/LiveTVView';
 import { ScreenWordmark } from './components/ScreenBrand';
 import { SettingsView } from './components/SettingsView';
 import { StoreView } from './components/StoreView';
+import {
+  STATIC_BANNER_ADS,
+  STATIC_CATALOG,
+  STATIC_LIVE_CHANNELS,
+} from './data/staticCatalog';
 import type {
   AdCampaign,
   AppTab,
@@ -21,6 +27,12 @@ import type {
   User,
 } from './types';
 import { loadPlayerPreferences, savePlayerPreferences } from './utils/schedule';
+
+function isValidCatalog(data: unknown): data is CatalogResponse {
+  if (!data || typeof data !== 'object') return false;
+  const candidate = data as Partial<CatalogResponse>;
+  return Array.isArray(candidate.films) && Array.isArray(candidate.categories);
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('home');
@@ -58,17 +70,36 @@ export default function App() {
   };
 
   const fetchCatalog = useCallback(async () => {
+    setLoadingCatalog(true);
+    setLoadingLive(true);
     try {
       const [data, liveRes, bannerRes] = await Promise.all([
-        apiRequest<CatalogResponse>('/api/catalog'),
-        apiRequest<{ channels: LiveChannel[] }>('/api/live-channels').catch(() => ({ channels: [] })),
-        apiRequest<{ ads: AdCampaign[] }>('/api/ads/serve?placement=banner').catch(() => ({ ads: [] })),
+        apiRequest<CatalogResponse>('/api/catalog', { timeoutMs: 8000 }),
+        apiRequest<{ channels: LiveChannel[] }>('/api/live-channels', { timeoutMs: 8000 }).catch(() => null),
+        apiRequest<{ ads: AdCampaign[] }>('/api/ads/serve?placement=banner', { timeoutMs: 8000 }).catch(() => null),
       ]);
-      setCatalog(data);
-      setLiveChannels(liveRes.channels || []);
-      setBannerAds(bannerRes.ads || []);
+
+      if (!isValidCatalog(data)) {
+        throw new Error('Catalog response was invalid.');
+      }
+
+      setCatalog({
+        films: data.films,
+        featuredBanners: Array.isArray(data.featuredBanners) ? data.featuredBanners : data.films.slice(0, 3),
+        popularTrailers: Array.isArray(data.popularTrailers) ? data.popularTrailers : data.films,
+        comedyPicks: Array.isArray(data.comedyPicks) ? data.comedyPicks : [],
+        categories: data.categories,
+        ownedFilmIds: Array.isArray(data.ownedFilmIds) ? data.ownedFilmIds : [],
+        progressMap: data.progressMap && typeof data.progressMap === 'object' ? data.progressMap : {},
+      });
+      setLiveChannels(Array.isArray(liveRes?.channels) ? liveRes.channels : STATIC_LIVE_CHANNELS);
+      setBannerAds(Array.isArray(bannerRes?.ads) ? bannerRes.ads : STATIC_BANNER_ADS);
     } catch {
-      // Keep previous catalog if refresh fails
+      // Static hosting (e.g. Cloudflare Workers / Pages without the Node API) falls back cleanly
+      // to the bundled cinema catalog so Home, Movies, and Live TV EPG always load immediately.
+      setCatalog((prev) => prev || STATIC_CATALOG);
+      setLiveChannels((prev) => (prev.length > 0 ? prev : STATIC_LIVE_CHANNELS));
+      setBannerAds((prev) => (prev.length > 0 ? prev : STATIC_BANNER_ADS));
     } finally {
       setLoadingCatalog(false);
       setLoadingLive(false);
@@ -246,90 +277,125 @@ export default function App() {
           </div>
         )}
 
-        {loadingCatalog && !catalog ? (
-          <div className="py-16 text-center text-xs text-slate-400">Loading screenit cinema catalog...</div>
-        ) : activeTab === 'home' && catalog ? (
-          <HomeView
-            featuredBanners={catalog.featuredBanners}
-            popularTrailers={catalog.popularTrailers}
-            comedyPicks={catalog.comedyPicks}
-            liveChannels={liveChannels}
-            bannerAd={bannerAds[0] || null}
-            ownedFilmIds={ownedFilmIds}
-            onSelectFilm={setSelectedFilm}
-            onOpenStore={openStore}
-            onOpenLiveTV={openLiveTV}
-          />
-        ) : activeTab === 'live' ? (
-          <LiveTVView
-            user={user}
-            channels={liveChannels}
-            loading={loadingLive}
-            bannerAd={bannerAds[1] || bannerAds[0] || null}
-            initialChannelId={initialLiveChannelId}
-            preferences={playerPreferences}
-            onPreferencesChange={handlePreferencesChange}
-            onChannelsChanged={fetchCatalog}
-            onOpenAuth={() => {
-              setReturnTabAfterAuth('live');
-              setActiveTab('settings');
-            }}
-            onUserUpdated={handleUserUpdated}
-            onClearInitialChannel={() => setInitialLiveChannelId(null)}
-          />
-        ) : activeTab === 'store' && catalog ? (
-          <StoreView
-            films={catalog.films}
-            categories={catalog.categories}
-            initialCategory={storeCategory}
-            ownedFilmIds={ownedFilmIds}
-            bannerAd={bannerAds[0] || null}
-            onSelectFilm={setSelectedFilm}
-          />
-        ) : activeTab === 'library' ? (
-          <LibraryView
-            user={user}
-            items={libraryItems}
-            loading={loadingLibrary}
-            onOpenStore={() => openStore('all')}
-            onOpenLiveTV={() => openLiveTV()}
-            onOpenAuth={() => {
-              setReturnTabAfterAuth('library');
-              setActiveTab('settings');
-            }}
-          />
-        ) : activeTab === 'distributor' ? (
-          <DistributorView
-            user={user}
-            categories={catalog?.categories || []}
-            liveChannels={liveChannels}
-            onOpenAuth={() => {
-              setReturnTabAfterAuth('distributor');
-              setActiveTab('settings');
-            }}
-            onUserUpdated={handleUserUpdated}
-            onSubmitted={fetchCatalog}
-            onOpenLiveTV={() => openLiveTV()}
-          />
-        ) : activeTab === 'admin' ? (
-          <AdminView
-            user={user}
-            onCatalogChanged={fetchCatalog}
-            onGoToSettings={() => setActiveTab('settings')}
-            onUserUpdated={handleUserUpdated}
-          />
-        ) : (
-          <SettingsView
-            user={user}
-            preferences={playerPreferences}
-            onPreferencesChange={handlePreferencesChange}
-            onAuthSuccess={handleAuthSuccess}
-            onUserUpdated={handleUserUpdated}
-            onLogout={handleLogout}
-            onOpenDistributor={() => setActiveTab('distributor')}
-            onOpenAdmin={() => setActiveTab('admin')}
-          />
-        )}
+        <ErrorBoundary>
+          {loadingCatalog && !catalog ? (
+            <div className="py-16 flex flex-col items-center justify-center gap-3 text-center">
+              <Loader2 className="w-6 h-6 text-teal-400 animate-spin" />
+              <p className="text-xs text-slate-400">Loading screenit cinema catalog...</p>
+            </div>
+          ) : activeTab === 'home' ? (
+            catalog && catalog.films.length > 0 ? (
+              <HomeView
+                featuredBanners={catalog.featuredBanners}
+                popularTrailers={catalog.popularTrailers}
+                comedyPicks={catalog.comedyPicks}
+                liveChannels={liveChannels}
+                bannerAd={bannerAds[0] || null}
+                ownedFilmIds={ownedFilmIds}
+                onSelectFilm={setSelectedFilm}
+                onOpenStore={openStore}
+                onOpenLiveTV={openLiveTV}
+              />
+            ) : (
+              <div className="p-8 my-6 rounded-2xl bg-[#161920] border border-white/10 text-center space-y-3 max-w-md mx-auto">
+                <h2 className="font-display text-base font-bold text-white">Cinema catalog unavailable</h2>
+                <p className="text-xs text-slate-400">
+                  We could not load the movie catalogue right now. Check your connection and retry.
+                </p>
+                <button
+                  onClick={() => void fetchCatalog()}
+                  className="min-h-[42px] px-4 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  Retry Loading
+                </button>
+              </div>
+            )
+          ) : activeTab === 'live' ? (
+            <LiveTVView
+              user={user}
+              channels={liveChannels}
+              loading={loadingLive}
+              bannerAd={bannerAds[1] || bannerAds[0] || null}
+              initialChannelId={initialLiveChannelId}
+              preferences={playerPreferences}
+              onPreferencesChange={handlePreferencesChange}
+              onChannelsChanged={fetchCatalog}
+              onOpenAuth={() => {
+                setReturnTabAfterAuth('live');
+                setActiveTab('settings');
+              }}
+              onUserUpdated={handleUserUpdated}
+              onClearInitialChannel={() => setInitialLiveChannelId(null)}
+            />
+          ) : activeTab === 'store' ? (
+            catalog ? (
+              <StoreView
+                films={catalog.films}
+                categories={catalog.categories}
+                initialCategory={storeCategory}
+                ownedFilmIds={ownedFilmIds}
+                bannerAd={bannerAds[0] || null}
+                onSelectFilm={setSelectedFilm}
+              />
+            ) : (
+              <div className="p-8 my-6 rounded-2xl bg-[#161920] border border-white/10 text-center space-y-3 max-w-md mx-auto">
+                <h2 className="font-display text-base font-bold text-white">Movies could not load</h2>
+                <p className="text-xs text-slate-400">Tap retry to refresh the screenit movie catalogue.</p>
+                <button
+                  onClick={() => void fetchCatalog()}
+                  className="min-h-[42px] px-4 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                  Retry Loading
+                </button>
+              </div>
+            )
+          ) : activeTab === 'library' ? (
+            <LibraryView
+              user={user}
+              items={libraryItems}
+              loading={loadingLibrary}
+              onOpenStore={() => openStore('all')}
+              onOpenLiveTV={() => openLiveTV()}
+              onOpenAuth={() => {
+                setReturnTabAfterAuth('library');
+                setActiveTab('settings');
+              }}
+            />
+          ) : activeTab === 'distributor' ? (
+            <DistributorView
+              user={user}
+              categories={catalog?.categories || []}
+              liveChannels={liveChannels}
+              onOpenAuth={() => {
+                setReturnTabAfterAuth('distributor');
+                setActiveTab('settings');
+              }}
+              onUserUpdated={handleUserUpdated}
+              onSubmitted={fetchCatalog}
+              onOpenLiveTV={() => openLiveTV()}
+            />
+          ) : activeTab === 'admin' ? (
+            <AdminView
+              user={user}
+              onCatalogChanged={fetchCatalog}
+              onGoToSettings={() => setActiveTab('settings')}
+              onUserUpdated={handleUserUpdated}
+            />
+          ) : (
+            <SettingsView
+              user={user}
+              preferences={playerPreferences}
+              onPreferencesChange={handlePreferencesChange}
+              onAuthSuccess={handleAuthSuccess}
+              onUserUpdated={handleUserUpdated}
+              onLogout={handleLogout}
+              onOpenDistributor={() => setActiveTab('distributor')}
+              onOpenAdmin={() => setActiveTab('admin')}
+            />
+          )}
+        </ErrorBoundary>
 
         <footer className="mt-8 pt-4 border-t border-white/6 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
           <span>© 2026 screenit · Alec Gomani</span>

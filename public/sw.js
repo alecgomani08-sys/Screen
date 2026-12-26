@@ -1,4 +1,4 @@
-const CACHE_NAME = 'screenit-shell-v2';
+const CACHE_NAME = 'screenit-shell-v3';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon.svg', '/pwa-192x192.png', '/pwa-512x512.png'];
 
 self.addEventListener('install', (event) => {

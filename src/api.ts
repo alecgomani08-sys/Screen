@@ -1,5 +1,14 @@
 let inMemoryToken: string | null = null;
 
+const rawApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
+export const API_BASE_URL = rawApiBase.trim().replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  if (!API_BASE_URL) return path;
+  return `${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
 }
@@ -8,36 +17,85 @@ export function getAuthToken(): string | null {
   return inMemoryToken;
 }
 
-export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers);
+export interface ApiRequestOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+export class ApiUnavailableError extends Error {
+  constructor(message = 'Backend API is not reachable on this host.') {
+    super(message);
+    this.name = 'ApiUnavailableError';
+  }
+}
+
+export async function apiRequest<T>(path: string, init: ApiRequestOptions = {}): Promise<T> {
+  const { timeoutMs = 10000, ...fetchInit } = init;
+  const headers = new Headers(fetchInit.headers);
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
-  if (!(init.body instanceof FormData) && !headers.has('Content-Type') && init.body) {
+  if (!(fetchInit.body instanceof FormData) && !headers.has('Content-Type') && fetchInit.body) {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
 
-  const res = await fetch(path, {
-    ...init,
-    headers,
-  });
+  const controller = new AbortController();
+  const timeoutId =
+    typeof window !== 'undefined' && timeoutMs > 0
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : null;
 
-  const text = await res.text();
-  let data: unknown = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = { error: text };
+  try {
+    const res = await fetch(resolveApiUrl(path), {
+      ...fetchInit,
+      headers,
+      signal: fetchInit.signal ?? controller.signal,
+    });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const text = await res.text();
+    const looksLikeHtml =
+      contentType.includes('text/html') ||
+      /^\s*<!doctype\s+html/i.test(text) ||
+      /^\s*<html[\s>]/i.test(text);
+
+    // On static hosts (e.g. Cloudflare Workers / Pages SPA fallback), /api/* returns index.html with 200 OK.
+    if (looksLikeHtml) {
+      throw new ApiUnavailableError(
+        'This action needs the screenit backend API (Supabase / server API) connected.'
+      );
+    }
+
+    let data: unknown = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        if (!res.ok) {
+          throw new Error(`Request failed (${res.status})`);
+        }
+        throw new ApiUnavailableError('Server returned an unexpected non-JSON response.');
+      }
+    }
+
+    if (!res.ok) {
+      const errObj = data as { error?: string } | null;
+      throw new Error(errObj?.error || `Request failed (${res.status})`);
+    }
+
+    return data as T;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiUnavailableError('Request timed out. Check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(timeoutId);
     }
   }
-
-  if (!res.ok) {
-    const errObj = data as { error?: string } | null;
-    throw new Error(errObj?.error || `Request failed (${res.status})`);
-  }
-
-  return data as T;
 }
 
 export function formatBytes(bytes: number): string {
